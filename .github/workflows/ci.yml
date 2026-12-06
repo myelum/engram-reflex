@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    uses: myelum/ci/.github/workflows/rust-linux-gate.yml@b6a02ce6db2305b3cab9369ca8b39b07f3d15b57
+    with:
+      toolchain: "1.99"
+      cache-key: engram-reflex-linux-gate
+
+  hygiene:
+    uses: myelum/ci/.github/workflows/hygiene-gate.yml@b6a02ce6db2305b3cab9369ca8b39b07f3d15b57
+    with:
+      check-plans: true
