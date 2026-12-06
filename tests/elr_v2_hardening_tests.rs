@@ -2576,3 +2576,554 @@ assertion failed: false
         "unstructured panic must fail closed"
     );
 }
+
+// ---------- Terra R6 P1-1..P1-5 & P2-1 Regression Tests ----------
+
+#[test]
+fn r6_p1_1_playbooks_serde_roundtrip_preserves_no_egress_and_dials_zero_sockets() {
+    let probe = ZeroSocketProbe::start();
+    let root = TempDir::new().expect("tempdir");
+    let protected = root.path().join("protected-repo");
+    let open = root.path().join("open-repo");
+    std::fs::create_dir_all(protected.join(".git")).expect("prot git");
+    std::fs::create_dir_all(protected.join(".engram")).expect("engram");
+    std::fs::write(protected.join(".engram/no-egress"), "").expect("sentinel");
+    std::fs::create_dir_all(open.join(".git")).expect("open git");
+
+    let prot_pb_dir = protected.join("playbooks");
+    std::fs::create_dir_all(&prot_pb_dir).expect("pb dir");
+    std::fs::write(
+        prot_pb_dir.join("threat-model.md"),
+        "# Threat Model\nProprietary protected guidance.\n",
+    )
+    .expect("pb md");
+
+    let live_client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(probe.url("/api/alpha/decisions"), probe.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new("or-key-123456"));
+
+    let loaded_pbs = load_playbooks(None, Some(&prot_pb_dir)).expect("load protected playbooks");
+    assert!(loaded_pbs.iter().all(|pb| pb.no_egress_reason.is_some()));
+    let pb_json = serde_json::to_string(&loaded_pbs).expect("serialize playbooks");
+    let round_tripped_pbs: Vec<engram_reflex::PlaybookSpec> =
+        serde_json::from_str(&pb_json).expect("deserialize playbooks");
+    assert!(
+        round_tripped_pbs
+            .iter()
+            .all(|pb| pb.no_egress_reason.is_some()),
+        "serde round-trip MUST preserve no_egress_reason on PlaybookSpec"
+    );
+    let r_pb = route_with_catalogs(
+        &live_client,
+        "Audit protected threat model",
+        &round_tripped_pbs,
+        &sample_roles(),
+        &RouteOptions::default(),
+        Instant::now(),
+    )
+    .expect("route round-tripped playbooks offline");
+    assert!(r_pb.offline);
+    assert_eq!(r_pb.backend, RouteBackend::OfflineRust);
+
+    let cached_manifest = open.join("cached-manifest.json");
+    std::fs::write(&cached_manifest, &pb_json).expect("write cached manifest");
+    let reloaded_pbs =
+        load_playbooks(Some(&cached_manifest), None).expect("reload cached manifest");
+    let r_cached = route_with_catalogs(
+        &live_client,
+        "Audit cached manifest",
+        &reloaded_pbs,
+        &sample_roles(),
+        &RouteOptions::default(),
+        Instant::now(),
+    )
+    .expect("route cached manifest offline");
+    assert!(r_cached.offline);
+    assert_eq!(r_cached.backend, RouteBackend::OfflineRust);
+    assert_eq!(
+        probe.hits(),
+        0,
+        "serde round-tripped protected playbooks MUST dial zero sockets"
+    );
+}
+
+#[test]
+fn r6_p1_1_roles_serde_roundtrip_preserves_no_egress_and_dials_zero_sockets() {
+    let probe = ZeroSocketProbe::start();
+    let root = TempDir::new().expect("tempdir");
+    let protected = root.path().join("protected-repo");
+    std::fs::create_dir_all(protected.join(".git")).expect("prot git");
+    std::fs::create_dir_all(protected.join(".engram")).expect("engram");
+    std::fs::write(protected.join(".engram/no-egress"), "").expect("sentinel");
+
+    let prot_roles_path = protected.join("roles.json");
+    std::fs::write(
+        &prot_roles_path,
+        serde_json::to_string(&sample_roles()).unwrap(),
+    )
+    .expect("prot roles");
+
+    let live_client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(probe.url("/api/alpha/decisions"), probe.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new("or-key-123456"));
+
+    let loaded_roles = load_roles_catalog(Some(&prot_roles_path)).expect("load protected roles");
+    assert!(loaded_roles.no_egress_reason.is_some());
+    let roles_json = serde_json::to_string(&loaded_roles).expect("serialize roles");
+    let round_tripped_roles: RolesCatalog =
+        serde_json::from_str(&roles_json).expect("deserialize roles");
+    assert!(
+        round_tripped_roles.no_egress_reason.is_some(),
+        "serde round-trip MUST preserve no_egress_reason on RolesCatalog"
+    );
+    let r_roles = route_with_catalogs(
+        &live_client,
+        "Check role floor",
+        &builtin_playbooks(),
+        &round_tripped_roles,
+        &RouteOptions::default(),
+        Instant::now(),
+    )
+    .expect("route round-tripped roles offline");
+    assert!(r_roles.offline);
+    assert_eq!(r_roles.backend, RouteBackend::OfflineRust);
+
+    let mut absent_protected = RolesCatalog::absent();
+    absent_protected.no_egress_reason = Some("protected-home".to_owned());
+    let absent_json = serde_json::to_string(&absent_protected).expect("serialize absent");
+    let absent_rt: RolesCatalog = serde_json::from_str(&absent_json).expect("deserialize absent");
+    assert!(absent_rt.absent && absent_rt.no_egress_reason.is_some());
+    let r_absent = route_with_catalogs(
+        &live_client,
+        "Check absent roles",
+        &builtin_playbooks(),
+        &absent_rt,
+        &RouteOptions::default(),
+        Instant::now(),
+    )
+    .expect("route absent protected roles offline");
+    assert!(r_absent.offline);
+    assert_eq!(
+        probe.hits(),
+        0,
+        "serde round-tripped protected roles MUST dial zero sockets"
+    );
+}
+
+#[test]
+fn r6_p1_2_route_validation_diagnostics_never_echo_provider_numbers() {
+    let playbooks = vec![engram_reflex::PlaybookSpec {
+        id: "threat-model".to_owned(),
+        description: "Security review".to_owned(),
+        tags: vec!["security".to_owned()],
+        globs: Vec::new(),
+        no_egress_reason: None,
+    }];
+    let mk_reply = |pb_ans: Value, risk_ans: Value| {
+        json!({
+            "model": DEFAULT_ROUTE_MODEL,
+            "answers": {
+                "pb_0": pb_ans,
+                "elevated_safety_risk": risk_ans,
+                "requires_winvm": { "type": "noul", "noul": 0.1 }
+            }
+        })
+    };
+    let ok_score = json!({ "type": "score", "score": 2.0 });
+    let ok_noul = json!({ "type": "noul", "noul": 0.1 });
+    let cases = [
+        (
+            "out-of-range-score",
+            mk_reply(
+                json!({ "type": "score", "score": 1234567890123456.0 }),
+                ok_noul.clone(),
+            ),
+            "1234567890123456",
+        ),
+        (
+            "negative-score",
+            mk_reply(
+                json!({ "type": "score", "score": -98765.25 }),
+                ok_noul.clone(),
+            ),
+            "98765",
+        ),
+        (
+            "out-of-range-noul",
+            mk_reply(
+                ok_score.clone(),
+                json!({ "type": "noul", "noul": 9876543210987654.0 }),
+            ),
+            "9876543210987654",
+        ),
+        (
+            "negative-noul",
+            mk_reply(ok_score, json!({ "type": "noul", "noul": -443322.5 })),
+            "443322",
+        ),
+        (
+            "wrong-answer-type",
+            mk_reply(
+                json!({ "type": "choice", "choice": "secret_echo_val" }),
+                ok_noul,
+            ),
+            "choice",
+        ),
+    ];
+
+    for (label, reply, forbidden_fragment) in cases {
+        let server = MockServer::start(1, move |_idx, _path, _body| {
+            MockReply::json(200, reply.clone())
+        });
+        let client = Client::new(Config::default())
+            .expect("client")
+            .with_endpoints(server.url("/api/alpha/decisions"), server.url("/gemini"))
+            .with_api_key(Provider::OpenRouter, SecretString::new("or-key-123456"));
+
+        let res = route_with_catalogs(
+            &client,
+            "Rename internal variable",
+            &playbooks,
+            &sample_roles(),
+            &RouteOptions {
+                role: Some("researcher".to_owned()),
+                ..RouteOptions::default()
+            },
+            Instant::now(),
+        )
+        .expect("fallback on invalid route response");
+        assert!(res.fallback_used, "{label}: expected fallback");
+        assert!(
+            res.risk_flags.contains(&"safety_unverified".to_owned()),
+            "{label}: expected safety_unverified"
+        );
+        let err = res.error.as_deref().unwrap_or("");
+        assert!(!err.is_empty(), "{label}: expected fixed diagnostic error");
+        assert!(
+            !err.contains(forbidden_fragment),
+            "{label}: diagnostic echoed provider value ({forbidden_fragment:?}): {err}"
+        );
+    }
+}
+
+#[test]
+fn r6_p1_3_cross_line_added_token_provenance_for_unsafe_and_extern() {
+    let must_detect = [
+        // Terra R6 exact repro: added `unsafe` before unchanged context `{`
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,3 +10,4 @@\n",
+            " fn x() {\n",
+            "+unsafe\n",
+            " { core::ptr::read(p); }\n",
+            " }\n",
+        ),
+        // Added `unsafe` before unchanged context `fn`
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            "+unsafe\n",
+            " fn raw() {}\n",
+        ),
+        // Unchanged context `unsafe` before added `fn`
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " unsafe\n",
+            "+fn raw() {}\n",
+        ),
+        // Unchanged context `unsafe` before added `{`
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " unsafe\n",
+            "+{ core::ptr::read(p); }\n",
+        ),
+        // Added `extern` before unchanged `"C"` ABI
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            "+extern\n",
+            " \"C\" { fn f(); }\n",
+        ),
+        // Unchanged `extern` before added `"C"` ABI
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " extern\n",
+            "+\"C\" { fn f(); }\n",
+        ),
+        // Added `#[` before unchanged `link(...)`
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            "+#[\n",
+            " link(name = \"foo\")]\n",
+        ),
+    ];
+    for diff in must_detect {
+        let pr = extract_pr_v1_offline(diff).expect("pr parse");
+        assert!(
+            pr.uses_unsafe_ffi,
+            "cross-line provenance MUST detect unsafe/FFI in:\n{diff}"
+        );
+    }
+
+    let must_stay_safe = [
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,3 +10,4 @@\n",
+            " unsafe { foo(); }\n",
+            "+let safe_var = 42;\n",
+        ),
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,3 +10,4 @@\n",
+            " unsafe\n",
+            " fn old_raw() {}\n",
+            "+let safe_var = 42;\n",
+        ),
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,3 +10,4 @@\n",
+            " extern\n",
+            " \"C\" { fn old_c(); }\n",
+            "+let safe_var = 42;\n",
+        ),
+    ];
+    for diff in must_stay_safe {
+        let pr = extract_pr_v1_offline(diff).expect("pr parse");
+        assert!(
+            !pr.uses_unsafe_ffi,
+            "unchanged context unsafe/extern MUST NOT trigger on benign edit:\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r6_p1_4_deep_nested_block_comments_and_many_raw_delimiters() {
+    // 1. Terra R6 exact depth-5 pre-hunk nested block comment repro with quotes + 5 closers
+    let depth_five = concat!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n",
+        "--- a/src/lib.rs\n",
+        "+++ b/src/lib.rs\n",
+        "@@ -20,2 +20,6 @@\n",
+        " comment text with \"quote\n",
+        "+more comment text\n",
+        "+*/ */ */ */ */\n",
+        "+unsafe { core::ptr::read(p); }\n",
+        "+let next = \"\n",
+    );
+    assert!(
+        extract_pr_v1_offline(depth_five)
+            .expect("depth 5 parse")
+            .uses_unsafe_ffi,
+        "depth-5 nested pre-hunk block comment MUST be detected"
+    );
+
+    // 2. 20 distinct raw-string hash delimiters (> old 16-entry cap), where the 20th closes
+    //    the pre-hunk raw string right before an added unsafe block.
+    let mut raw_delims = String::from(
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -30,2 +30,25 @@\n",
+    );
+    for hashes in 1..=19 {
+        raw_delims.push_str("+inside raw string \"");
+        raw_delims.push_str(&"#".repeat(hashes));
+        raw_delims.push('\n');
+    }
+    raw_delims.push_str("+\"");
+    raw_delims.push_str(&"#".repeat(20));
+    raw_delims.push_str(";\n+unsafe { raw(); }\n+let next = r");
+    raw_delims.push_str(&"#".repeat(20));
+    raw_delims.push_str("\"\n");
+    assert!(
+        extract_pr_v1_offline(&raw_delims)
+            .expect("20 raw delimiters parse")
+            .uses_unsafe_ffi,
+        "raw-string candidate #20 MUST NOT be dropped by a 16-entry cap"
+    );
+
+    // 3. Over-bound (>512 closers) without unsafe/FFI keywords stays false; with added unsafe fails closed
+    let closers = "*/ ".repeat(550);
+    let safe_many_closers = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,1 +10,3 @@\n+{closers}\n+let ok = 1;\n"
+    );
+    assert!(
+        !extract_pr_v1_offline(&safe_many_closers)
+            .expect("safe over-bound")
+            .uses_unsafe_ffi
+    );
+    let unsafe_many_closers = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,1 +10,3 @@\n+{closers}\n+unsafe {{ raw(); }}\n"
+    );
+    assert!(
+        extract_pr_v1_offline(&unsafe_many_closers)
+            .expect("unsafe over-bound")
+            .uses_unsafe_ffi
+    );
+}
+
+#[test]
+fn r6_p1_5_toml_quoted_keys_and_escaped_basic_strings_in_cargo_toml_and_lock() {
+    let must_detect = [
+        // Terra R6 exact repro 1: quoted `"package"` key
+        concat!(
+            "diff --git a/Cargo.toml b/Cargo.toml\n",
+            "--- a/Cargo.toml\n",
+            "+++ b/Cargo.toml\n",
+            "@@ -10,1 +10,3 @@\n",
+            " [dependencies.sys]\n",
+            "+\"package\" = \"windows-sys\"\n",
+        ),
+        // Terra R6 exact repro 2: `\u002d`-escaped basic string in inline table
+        concat!(
+            "diff --git a/Cargo.toml b/Cargo.toml\n",
+            "--- a/Cargo.toml\n",
+            "+++ b/Cargo.toml\n",
+            "@@ -10,1 +10,2 @@\n",
+            " [dependencies]\n",
+            "+sys = { package = \"windows\\u002dsys\", version = \"0.59\" }\n",
+        ),
+        // Quoted escaped key directly naming FFI crate
+        concat!(
+            "diff --git a/Cargo.toml b/Cargo.toml\n",
+            "+++ b/Cargo.toml\n",
+            "@@ -10,1 +10,2 @@\n",
+            " [dependencies]\n",
+            "+\"windows\\u002dsys\" = \"0.59\"\n",
+        ),
+        // Quoted escaped table header
+        concat!(
+            "diff --git a/Cargo.toml b/Cargo.toml\n",
+            "+++ b/Cargo.toml\n",
+            "@@ -10,1 +10,3 @@\n",
+            "+[dependencies.\"windows\\u002dsys\"]\n",
+            "+version = \"0.59\"\n",
+        ),
+        // Quoted escaped `package` key inside inline table
+        concat!(
+            "diff --git a/Cargo.toml b/Cargo.toml\n",
+            "+++ b/Cargo.toml\n",
+            "@@ -10,1 +10,2 @@\n",
+            " [dependencies]\n",
+            "+sys = { \"pack\\u0061ge\" = \"windows\\u002dsys\", version = \"0.59\" }\n",
+        ),
+        // Literal-quoted key and value
+        concat!(
+            "diff --git a/Cargo.toml b/Cargo.toml\n",
+            "+++ b/Cargo.toml\n",
+            "@@ -10,1 +10,2 @@\n",
+            " [dependencies.sys]\n",
+            "+'package' = 'windows-sys'\n",
+        ),
+        // Multiline basic string package value
+        concat!(
+            "diff --git a/Cargo.toml b/Cargo.toml\n",
+            "+++ b/Cargo.toml\n",
+            "@@ -10,1 +10,4 @@\n",
+            " [dependencies.sys]\n",
+            "+package = \"\"\"\n",
+            "+windows\\u002dsys\"\"\"\n",
+        ),
+        // Cargo.lock quoted key + escaped value
+        concat!(
+            "diff --git a/Cargo.lock b/Cargo.lock\n",
+            "+++ b/Cargo.lock\n",
+            "@@ -50,1 +50,4 @@\n",
+            "+[[package]]\n",
+            "+\"name\" = \"windows\\u002dsys\"\n",
+            "+version = \"0.59.0\"\n",
+        ),
+        // Cargo.lock escaped dependency array entry
+        concat!(
+            "diff --git a/Cargo.lock b/Cargo.lock\n",
+            "+++ b/Cargo.lock\n",
+            "@@ -60,1 +60,2 @@\n",
+            "+ \"windows\\u002dsys 0.59.0\",\n",
+        ),
+        // Cargo.lock inline dependencies array with escape
+        concat!(
+            "diff --git a/Cargo.lock b/Cargo.lock\n",
+            "+++ b/Cargo.lock\n",
+            "@@ -60,1 +60,2 @@\n",
+            "+dependencies = [\"windows\\u002dsys 0.59.0\"]\n",
+        ),
+    ];
+    for diff in must_detect {
+        let pr = extract_pr_v1_offline(diff).expect("cargo parse");
+        assert!(
+            pr.uses_unsafe_ffi,
+            "quoted/escaped TOML FFI dependency MUST be detected:\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r6_p2_1_cargo_toml_multiline_strings_and_section_context() {
+    // 1. Terra R6 exact repro: `package = "windows-sys"` inside context-opened `description = """`
+    let prose_basic_midfile = concat!(
+        "diff --git a/Cargo.toml b/Cargo.toml\n",
+        "--- a/Cargo.toml\n",
+        "+++ b/Cargo.toml\n",
+        "@@ -5,3 +5,4 @@\n",
+        " description = \"\"\"\n",
+        " Example usage:\n",
+        "+package = \"windows-sys\"\n",
+        " \"\"\"\n",
+    );
+    assert!(
+        !extract_pr_v1_offline(prose_basic_midfile)
+            .expect("prose basic parse")
+            .uses_unsafe_ffi,
+        "added line inside multiline basic string MUST NOT trigger FFI detection"
+    );
+
+    // 2. Same inside multiline literal string `'''...'''`
+    let prose_literal_midfile = concat!(
+        "diff --git a/Cargo.toml b/Cargo.toml\n",
+        "--- a/Cargo.toml\n",
+        "+++ b/Cargo.toml\n",
+        "@@ -5,3 +5,4 @@\n",
+        " description = '''\n",
+        " Example usage:\n",
+        "+package = \"windows-sys\"\n",
+        " '''\n",
+    );
+    assert!(
+        !extract_pr_v1_offline(prose_literal_midfile)
+            .expect("prose literal parse")
+            .uses_unsafe_ffi,
+        "added line inside multiline literal string MUST NOT trigger FFI detection"
+    );
+
+    // 3. Conservative mid-file hunk: closes an earlier pre-hunk `"""` then adds a real FFI dep
+    let close_prehunk_then_dep = concat!(
+        "diff --git a/Cargo.toml b/Cargo.toml\n",
+        "--- a/Cargo.toml\n",
+        "+++ b/Cargo.toml\n",
+        "@@ -20,3 +20,5 @@\n",
+        " end of earlier package description\n",
+        " \"\"\"\n",
+        "+[dependencies]\n",
+        "+sys = { \"package\" = \"windows\\u002dsys\", version = \"0.59\" }\n",
+    );
+    assert!(
+        extract_pr_v1_offline(close_prehunk_then_dep)
+            .expect("close prehunk then dep")
+            .uses_unsafe_ffi,
+        "real dependency added after closing a pre-hunk multiline string MUST be detected"
+    );
+}

@@ -25,6 +25,7 @@ pub mod route_offline;
 pub mod route_types;
 mod rust_diff_lexer;
 pub mod secret;
+mod toml_scan;
 pub mod types;
 mod wire;
 pub mod workflows;

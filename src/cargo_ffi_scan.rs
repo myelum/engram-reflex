@@ -1,9 +1,14 @@
 //! Deterministic TOML/lockfile FFI dependency scanner for offline `pr.v1` extraction.
 //!
-//! Detects direct `Cargo.toml` keys (`windows-sys = ...`), dependency table headers
-//! (`[dependencies.windows-sys]`), renamed dependencies (`sys = { package = "windows-sys" }`,
-//! `package = "windows-sys"`, `sys.package = "windows-sys"`), and `Cargo.lock` entries
-//! (`name = "windows-sys"`, `"windows-sys 0.59.0"`), while ignoring `#` comments and prose.
+//! Tracks TOML table sections and multiline strings (`"""..."""` / `'''...'''`) across hunk
+//! post-image lines, unquotes basic/literal TOML keys, and decodes TOML basic-string escapes
+//! so renamed/escaped dependencies are detected while multiline prose and `#` comments are ignored.
+
+use crate::toml_scan::{
+    decode_toml_multiline_basic, find_closing_triple_quote, for_each_toml_array_string,
+    for_each_toml_inline_entry, is_triple_quote, is_valid_toml_continuation, parse_toml_assignment,
+    parse_toml_string_at, parse_toml_table_header, preceded_by_value_introducer, skip_toml_quoted,
+};
 
 const FFI_CRATES: [&str; 14] = [
     "windows-sys",
@@ -22,196 +27,416 @@ const FFI_CRATES: [&str; 14] = [
     "libffi",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TomlStrState {
+    None,
+    MultilineBasic,
+    MultilineLiteral,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CargoSection {
+    Unknown,
+    Dependencies,
+    NonDependencies,
+}
+
+struct PendingMultilineValue {
+    basic: bool,
+    from_added: bool,
+    buf: String,
+}
+
+/// Stateful cross-line TOML scanner for `Cargo.toml` snippets and diff hunks.
+pub(crate) struct CargoTomlScanner {
+    str_state: TomlStrState,
+    section: CargoSection,
+    invalid: bool,
+    pending_value: Option<PendingMultilineValue>,
+}
+
+impl CargoTomlScanner {
+    pub(crate) fn new() -> Self {
+        Self::with_initial(TomlStrState::None)
+    }
+
+    fn with_initial(str_state: TomlStrState) -> Self {
+        Self {
+            str_state,
+            section: CargoSection::Unknown,
+            invalid: false,
+            pending_value: None,
+        }
+    }
+
+    pub(crate) fn scan_line(&mut self, line: &str, record_ffi: bool) -> bool {
+        self.scan_line_with_mode(line, record_ffi, false)
+    }
+
+    fn scan_line_with_mode(&mut self, line: &str, record_ffi: bool, is_lock: bool) -> bool {
+        let code = match self.str_state {
+            TomlStrState::MultilineBasic => {
+                match self.advance_multiline(line, b'"', true, record_ffi) {
+                    (true, _) => return true,
+                    (false, Some(rem)) => rem,
+                    (false, None) => return false,
+                }
+            }
+            TomlStrState::MultilineLiteral => {
+                match self.advance_multiline(line, b'\'', false, record_ffi) {
+                    (true, _) => return true,
+                    (false, Some(rem)) => rem,
+                    (false, None) => return false,
+                }
+            }
+            TomlStrState::None => {
+                let (slice, opened_tail) = self.scan_code_line_state(line);
+                if let Some((basic, tail)) = opened_tail {
+                    self.maybe_start_pending_multiline(slice, basic, tail, record_ffi, is_lock);
+                }
+                slice
+            }
+        };
+        let clean = code.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        if is_lock {
+            if record_ffi && is_cargo_lock_ffi_code_line(clean) {
+                return true;
+            }
+            if parse_toml_table_header(clean).is_none()
+                && parse_toml_assignment(clean).is_none()
+                && !is_valid_toml_continuation(clean)
+            {
+                self.invalid = true;
+            }
+            return false;
+        }
+        if let Some(segments) = parse_toml_table_header(clean) {
+            let (section, header_ffi) = classify_cargo_table_header(&segments);
+            self.section = section;
+            return record_ffi && header_ffi;
+        }
+        if let Some((lhs, rhs)) = parse_toml_assignment(clean) {
+            return record_ffi
+                && self.section != CargoSection::NonDependencies
+                && check_cargo_toml_assignment(&lhs, rhs);
+        }
+        if !is_valid_toml_continuation(clean) {
+            self.invalid = true;
+        }
+        false
+    }
+
+    fn maybe_start_pending_multiline(
+        &mut self,
+        prefix: &str,
+        basic: bool,
+        tail: &str,
+        record_ffi: bool,
+        is_lock: bool,
+    ) {
+        let Some((lhs, rhs)) = parse_toml_assignment(prefix.trim()) else {
+            return;
+        };
+        if !rhs.is_empty() {
+            return;
+        }
+        let capture = if is_lock {
+            lhs.len() == 1 && lhs[0].eq_ignore_ascii_case("name")
+        } else {
+            self.section != CargoSection::NonDependencies
+                && lhs
+                    .last()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("package"))
+        };
+        if capture {
+            let mut buf = String::new();
+            if tail.len() <= 128 {
+                buf.push_str(tail);
+            }
+            self.pending_value = Some(PendingMultilineValue {
+                basic,
+                from_added: record_ffi,
+                buf,
+            });
+        }
+    }
+
+    fn advance_multiline<'a>(
+        &mut self,
+        line: &'a str,
+        quote: u8,
+        allow_escapes: bool,
+        record_ffi: bool,
+    ) -> (bool, Option<&'a str>) {
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if allow_escapes && b[i] == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if is_triple_quote(b, i, quote) {
+                let close_start = i;
+                while i < b.len() && b[i] == quote {
+                    i += 1;
+                }
+                self.str_state = TomlStrState::None;
+                let matched_pending =
+                    self.finish_pending_multiline(&line[..close_start], record_ffi);
+                let (rest, _) = self.scan_code_line_state(&line[i..]);
+                let trimmed = rest.trim();
+                if !trimmed.is_empty() && !matches!(trimmed.as_bytes()[0], b',' | b'}' | b']') {
+                    self.invalid = true;
+                }
+                return (matched_pending, Some(rest));
+            }
+            i += 1;
+        }
+        if let Some(pending) = &mut self.pending_value {
+            pending.from_added |= record_ffi;
+            if pending.buf.len() + line.len() < 128 {
+                if !pending.buf.is_empty() {
+                    pending.buf.push('\n');
+                }
+                pending.buf.push_str(line);
+            }
+        }
+        (false, None)
+    }
+
+    fn finish_pending_multiline(&mut self, tail: &str, record_ffi: bool) -> bool {
+        let Some(mut pending) = self.pending_value.take() else {
+            return false;
+        };
+        pending.from_added |= record_ffi;
+        if !pending.from_added {
+            return false;
+        }
+        if pending.buf.len() + tail.len() < 128 {
+            if !pending.buf.is_empty() && !tail.is_empty() {
+                pending.buf.push('\n');
+            }
+            pending.buf.push_str(tail);
+        }
+        let decoded = if pending.basic {
+            decode_toml_multiline_basic(&pending.buf).unwrap_or(pending.buf)
+        } else {
+            pending.buf
+        };
+        is_ffi_crate_name(&decoded)
+    }
+
+    fn scan_code_line_state<'a>(&mut self, line: &'a str) -> (&'a str, Option<(bool, &'a str)>) {
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'#' {
+                return (&line[..i], None);
+            }
+            if is_triple_quote(b, i, b'"') || is_triple_quote(b, i, b'\'') {
+                let q = b[i];
+                if !preceded_by_value_introducer(b, i) {
+                    self.invalid = true;
+                }
+                if let Some(after) = find_closing_triple_quote(b, i + 3, q, q == b'"') {
+                    i = after;
+                    continue;
+                }
+                let basic = q == b'"';
+                self.str_state = if basic {
+                    TomlStrState::MultilineBasic
+                } else {
+                    TomlStrState::MultilineLiteral
+                };
+                return (&line[..i], Some((basic, &line[i + 3..])));
+            }
+            if b[i] == b'"' || b[i] == b'\'' {
+                i = skip_toml_quoted(b, i);
+                continue;
+            }
+            i += 1;
+        }
+        (line, None)
+    }
+}
+
+/// Evaluate a unified diff hunk's post-image lines for `Cargo.toml` (P1-5, P2-1).
+pub(crate) fn scan_cargo_toml_hunk(
+    hunk_post_lines: &[(bool, &str)],
+    starts_at_line_one: bool,
+) -> bool {
+    scan_hunk_with_mode(hunk_post_lines, starts_at_line_one, false)
+}
+
+/// Evaluate a unified diff hunk's post-image lines for `Cargo.lock` (P1-5).
+pub(crate) fn scan_cargo_lock_hunk(
+    hunk_post_lines: &[(bool, &str)],
+    starts_at_line_one: bool,
+) -> bool {
+    scan_hunk_with_mode(hunk_post_lines, starts_at_line_one, true)
+}
+
+fn scan_hunk_with_mode(
+    hunk_post_lines: &[(bool, &str)],
+    starts_at_line_one: bool,
+    is_lock: bool,
+) -> bool {
+    if !hunk_post_lines.iter().any(|(added, _)| *added) {
+        return false;
+    }
+    let (found, invalid) = run_hunk_scan(hunk_post_lines, TomlStrState::None, is_lock);
+    if found {
+        return true;
+    }
+    if starts_at_line_one || !invalid {
+        return false;
+    }
+    for (delim, init) in [
+        ("\"\"\"", TomlStrState::MultilineBasic),
+        ("'''", TomlStrState::MultilineLiteral),
+    ] {
+        if hunk_post_lines.iter().any(|(_, l)| l.contains(delim)) {
+            let (cand_found, cand_invalid) = run_hunk_scan(hunk_post_lines, init, is_lock);
+            if cand_found && !cand_invalid {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn run_hunk_scan(
+    hunk_post_lines: &[(bool, &str)],
+    init: TomlStrState,
+    is_lock: bool,
+) -> (bool, bool) {
+    let mut scanner = CargoTomlScanner::with_initial(init);
+    let mut found = false;
+    for &(is_added, line) in hunk_post_lines {
+        if scanner.scan_line_with_mode(line, is_added, is_lock) {
+            found = true;
+        }
+    }
+    (found, scanner.invalid)
+}
+
+fn is_cargo_lock_ffi_code_line(clean: &str) -> bool {
+    if let Some((lhs, rhs)) = parse_toml_assignment(clean) {
+        if lhs.len() == 1 && lhs[0].eq_ignore_ascii_case("name") {
+            return parse_toml_string_at(rhs, 0).is_some_and(|(val, _)| is_ffi_crate_name(&val));
+        }
+        return lhs.len() == 1
+            && lhs[0].eq_ignore_ascii_case("dependencies")
+            && for_each_toml_array_string(rhs, |val| {
+                val.split_whitespace().next().is_some_and(is_ffi_crate_name)
+            });
+    }
+    if let Some((val, end)) = parse_toml_string_at(clean, 0) {
+        let rest = clean[end..].trim();
+        return (rest.is_empty() || rest == ",")
+            && val.split_whitespace().next().is_some_and(is_ffi_crate_name);
+    }
+    false
+}
+
 fn is_ffi_crate_name(raw: &str) -> bool {
     let normalized = raw.trim().to_ascii_lowercase().replace('_', "-");
     FFI_CRATES.contains(&normalized.as_str())
 }
 
-/// Detect FFI crate additions in `Cargo.toml` (direct keys, `[...dependencies.<crate>]`
-/// headers, and renamed `package = "<crate>"` inline/table/dotted keys), ignoring comments.
-pub(crate) fn is_cargo_toml_ffi_dep_line(line: &str) -> bool {
-    let clean = strip_toml_comment(line).trim();
-    if clean.is_empty() {
-        return false;
-    }
-    if clean.starts_with('[') && clean.ends_with(']') {
-        let inner = clean.trim_matches(|c| c == '[' || c == ']').trim();
-        let segments = split_toml_dotted_segments(inner);
-        for pair in segments.windows(2) {
-            let section = unquote_toml_token(pair[0]).to_ascii_lowercase();
-            if matches!(
-                section.as_str(),
-                "dependencies" | "dev-dependencies" | "build-dependencies"
-            ) && is_ffi_crate_name(unquote_toml_token(pair[1]))
-            {
-                return true;
-            }
+fn is_dep_section_name(seg: &str) -> bool {
+    matches!(
+        seg.to_ascii_lowercase().as_str(),
+        "dependencies" | "dev-dependencies" | "build-dependencies"
+    )
+}
+
+fn classify_cargo_table_header(segments: &[String]) -> (CargoSection, bool) {
+    for pair in segments.windows(2) {
+        if is_dep_section_name(&pair[0]) {
+            return (CargoSection::Dependencies, is_ffi_crate_name(&pair[1]));
         }
-        return false;
     }
-    if toml_assigned_string_for_key(clean, "package").is_some_and(is_ffi_crate_name) {
+    if segments.last().is_some_and(|s| is_dep_section_name(s)) {
+        return (CargoSection::Dependencies, false);
+    }
+    if segments
+        .first()
+        .is_some_and(|s| s.eq_ignore_ascii_case("patch"))
+    {
+        let ffi = segments.get(2).is_some_and(|s| is_ffi_crate_name(s));
+        return (CargoSection::Dependencies, ffi);
+    }
+    if segments.first().is_some_and(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "package"
+                | "lib"
+                | "bin"
+                | "example"
+                | "test"
+                | "bench"
+                | "features"
+                | "profile"
+                | "lints"
+                | "badges"
+        )
+    }) {
+        return (CargoSection::NonDependencies, false);
+    }
+    (CargoSection::Unknown, false)
+}
+
+fn check_cargo_toml_assignment(lhs: &[String], rhs: &str) -> bool {
+    if lhs.first().is_some_and(|s| is_ffi_crate_name(s)) {
         return true;
     }
-    if let Some((lhs, _)) = clean.split_once('=') {
-        let first_seg = split_toml_dotted_segments(lhs.trim())
-            .into_iter()
-            .next()
-            .unwrap_or("");
-        if is_ffi_crate_name(unquote_toml_token(first_seg)) {
+    for pair in lhs.windows(2) {
+        if is_dep_section_name(&pair[0]) && is_ffi_crate_name(&pair[1]) {
             return true;
         }
     }
+    if lhs.first().is_some_and(|s| s.eq_ignore_ascii_case("patch"))
+        && lhs.get(2).is_some_and(|s| is_ffi_crate_name(s))
+    {
+        return true;
+    }
+    if lhs
+        .last()
+        .is_some_and(|s| s.eq_ignore_ascii_case("package"))
+        && parse_toml_string_at(rhs, 0).is_some_and(|(val, _)| is_ffi_crate_name(&val))
+    {
+        return true;
+    }
+    if rhs.starts_with('{') {
+        let in_dep_map = lhs.last().is_some_and(|s| is_dep_section_name(s));
+        return inline_table_contains_ffi_dep(rhs, in_dep_map, 0);
+    }
     false
 }
 
-/// Detect FFI crate additions in `Cargo.lock` (`name = "<crate>"` and `"<crate> ..."` entries).
-pub(crate) fn is_cargo_lock_ffi_line(line: &str) -> bool {
-    let clean = strip_toml_comment(line).trim();
-    if clean.is_empty() {
+fn inline_table_contains_ffi_dep(table: &str, in_dep_map: bool, depth: usize) -> bool {
+    if depth >= 4 {
         return false;
     }
-    if toml_assigned_string_for_key(clean, "name").is_some_and(is_ffi_crate_name) {
-        return true;
-    }
-    if let Some(inner) = clean
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix("\",").or_else(|| s.strip_suffix('"')))
-        && let Some(crate_name) = inner.split_whitespace().next()
-        && is_ffi_crate_name(crate_name)
-    {
-        return true;
-    }
-    false
-}
-
-/// Strip an unquoted TOML `# ...` comment while preserving `#` inside `"..."` and `'...'`.
-fn strip_toml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(b'"') => {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if b == b'"' {
-                    quote = None;
-                }
-            }
-            Some(b'\'') => {
-                if b == b'\'' {
-                    quote = None;
-                }
-            }
-            Some(_) => {}
-            None => {
-                if b == b'#' {
-                    return &line[..i];
-                }
-                if b == b'"' || b == b'\'' {
-                    quote = Some(b);
-                }
-            }
+    for_each_toml_inline_entry(table, |key, val_slice| {
+        if in_dep_map && key.first().is_some_and(|s| is_ffi_crate_name(s)) {
+            return true;
         }
-        i += 1;
-    }
-    line
-}
-
-fn unquote_toml_token(tok: &str) -> &str {
-    let t = tok.trim();
-    if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
-    {
-        &t[1..t.len() - 1]
-    } else {
-        t
-    }
-}
-
-/// Scan unquoted TOML text for `<target_key> = "<value>"` or `<target_key> = '<value>'`
-/// without matching inside string values.
-fn toml_assigned_string_for_key<'a>(clean: &'a str, target_key: &str) -> Option<&'a str> {
-    let bytes = clean.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' || b == b'\'' {
-            i = skip_toml_quoted(bytes, i);
-            continue;
+        if key
+            .last()
+            .is_some_and(|s| s.eq_ignore_ascii_case("package"))
+            && parse_toml_string_at(val_slice, 0).is_some_and(|(val, _)| is_ffi_crate_name(&val))
+        {
+            return true;
         }
-        let is_key_boundary = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'{' | b',' | b'.');
-        if is_key_boundary && is_toml_key_char(b) {
-            let start = i;
-            while i < bytes.len() && is_toml_key_char(bytes[i]) {
-                i += 1;
-            }
-            if clean[start..i].eq_ignore_ascii_case(target_key) {
-                let mut j = i;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'=' {
-                    j += 1;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                        let end = skip_toml_quoted(bytes, j);
-                        if end >= j + 2 {
-                            return Some(&clean[j + 1..end - 1]);
-                        }
-                    }
-                }
-            }
-            continue;
+        if val_slice.starts_with('{') {
+            let nested_dep_map = key.last().is_some_and(|s| is_dep_section_name(s));
+            return inline_table_contains_ffi_dep(val_slice, nested_dep_map, depth + 1);
         }
-        i += 1;
-    }
-    None
-}
-
-fn skip_toml_quoted(bytes: &[u8], start: usize) -> usize {
-    let q = bytes[start];
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if q == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == q {
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn is_toml_key_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
-}
-
-fn split_toml_dotted_segments(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            i = skip_toml_quoted(bytes, i);
-            continue;
-        }
-        if bytes[i] == b'.' {
-            out.push(text[start..i].trim());
-            start = i + 1;
-        }
-        i += 1;
-    }
-    if start <= text.len() {
-        out.push(text[start..].trim());
-    }
-    out
+        false
+    })
 }

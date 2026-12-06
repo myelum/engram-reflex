@@ -2,10 +2,13 @@
 
 use std::collections::BTreeSet;
 
-use crate::cargo_ffi_scan::{is_cargo_lock_ffi_line, is_cargo_toml_ffi_dep_line};
+use crate::cargo_ffi_scan::{CargoTomlScanner, scan_cargo_lock_hunk, scan_cargo_toml_hunk};
 use crate::extract_offline::strip_ansi;
 use crate::extract_schema::PrV1;
 use crate::rust_diff_lexer::{InitialLexState, RustDiffLexer};
+
+/// Upper bound on speculative pre-hunk initial states before conservatively flagging uncertainty.
+const MAX_HUNK_INITIAL_STATES: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiffFileKind {
@@ -86,6 +89,7 @@ fn parse_hunk_new_start(header: &str) -> Option<usize> {
 
 fn detect_unsafe_ffi(text: &str) -> bool {
     let mut raw_lexer = RustDiffLexer::new();
+    let mut raw_cargo = CargoTomlScanner::new();
     let mut in_unified_hunk = false;
     let mut hunk_starts_at_line_one = false;
     let mut file_kind = DiffFileKind::Unknown;
@@ -93,11 +97,12 @@ fn detect_unsafe_ffi(text: &str) -> bool {
 
     for raw_line in text.lines() {
         if raw_line.starts_with("diff --git ") || raw_line.starts_with("+++ ") {
-            if flush_rust_hunk(&mut hunk_post_lines, hunk_starts_at_line_one) {
+            if flush_hunk(&mut hunk_post_lines, file_kind, hunk_starts_at_line_one) {
                 return true;
             }
             in_unified_hunk = false;
             raw_lexer = RustDiffLexer::new();
+            raw_cargo = CargoTomlScanner::new();
             if let Some(kind) = parse_diff_file_kind(raw_line) {
                 file_kind = kind;
             }
@@ -107,7 +112,7 @@ fn detect_unsafe_ffi(text: &str) -> bool {
             continue;
         }
         if raw_line.starts_with("@@ ") {
-            if flush_rust_hunk(&mut hunk_post_lines, hunk_starts_at_line_one) {
+            if flush_hunk(&mut hunk_post_lines, file_kind, hunk_starts_at_line_one) {
                 return true;
             }
             in_unified_hunk = true;
@@ -116,28 +121,10 @@ fn detect_unsafe_ffi(text: &str) -> bool {
         }
 
         if in_unified_hunk {
-            match file_kind {
-                DiffFileKind::CargoToml => {
-                    if let Some(added) = raw_line.strip_prefix('+')
-                        && is_cargo_toml_ffi_dep_line(added)
-                    {
-                        return true;
-                    }
-                }
-                DiffFileKind::CargoLock => {
-                    if let Some(added) = raw_line.strip_prefix('+')
-                        && is_cargo_lock_ffi_line(added)
-                    {
-                        return true;
-                    }
-                }
-                DiffFileKind::Rust | DiffFileKind::Unknown | DiffFileKind::Other => {
-                    if let Some(added) = raw_line.strip_prefix('+') {
-                        hunk_post_lines.push((true, added));
-                    } else if let Some(ctx) = raw_line.strip_prefix(' ') {
-                        hunk_post_lines.push((false, ctx));
-                    }
-                }
+            if let Some(added) = raw_line.strip_prefix('+') {
+                hunk_post_lines.push((true, added));
+            } else if let Some(ctx) = raw_line.strip_prefix(' ') {
+                hunk_post_lines.push((false, ctx));
             }
             continue;
         }
@@ -147,7 +134,7 @@ fn detect_unsafe_ffi(text: &str) -> bool {
             continue;
         }
         let line = raw_line.strip_prefix('+').unwrap_or(raw_line);
-        if is_cargo_toml_ffi_dep_line(line) || raw_lexer.lex_line(line) {
+        if raw_cargo.scan_line(line, true) || raw_lexer.lex_line(line) {
             return true;
         }
         if file_kind != DiffFileKind::Rust {
@@ -160,21 +147,45 @@ fn detect_unsafe_ffi(text: &str) -> bool {
             }
         }
     }
-    flush_rust_hunk(&mut hunk_post_lines, hunk_starts_at_line_one)
+    flush_hunk(&mut hunk_post_lines, file_kind, hunk_starts_at_line_one)
 }
 
-/// Evaluate a unified diff hunk's post-image (`' '` context + `'+'` added lines) across all
-/// syntactically plausible pre-hunk lexer states (P1-3).
-fn flush_rust_hunk(hunk_post_lines: &mut Vec<(bool, &str)>, starts_at_line_one: bool) -> bool {
+/// Evaluate a unified diff hunk's post-image (`' '` context + `'+'` added lines) using the
+/// appropriate file-kind scanner (`Cargo.toml`, `Cargo.lock`, or Rust).
+fn flush_hunk(
+    hunk_post_lines: &mut Vec<(bool, &str)>,
+    file_kind: DiffFileKind,
+    starts_at_line_one: bool,
+) -> bool {
     if hunk_post_lines.is_empty() {
         return false;
     }
-    let candidates = collect_candidate_initial_states(hunk_post_lines, starts_at_line_one);
+    let detected = match file_kind {
+        DiffFileKind::CargoToml => scan_cargo_toml_hunk(hunk_post_lines, starts_at_line_one),
+        DiffFileKind::CargoLock => scan_cargo_lock_hunk(hunk_post_lines, starts_at_line_one),
+        DiffFileKind::Rust | DiffFileKind::Unknown | DiffFileKind::Other => {
+            scan_rust_hunk(hunk_post_lines, starts_at_line_one)
+        }
+    };
+    hunk_post_lines.clear();
+    detected
+}
+
+fn scan_rust_hunk(hunk_post_lines: &[(bool, &str)], starts_at_line_one: bool) -> bool {
+    if !hunk_post_lines.iter().any(|(is_added, _)| *is_added)
+        || !hunk_mentions_unsafe_or_ffi(hunk_post_lines)
+    {
+        return false;
+    }
+    let Some(candidates) = collect_candidate_initial_states(hunk_post_lines, starts_at_line_one)
+    else {
+        // Fail closed when added unsafe/FFI markers appear in a hunk exceeding state bounds.
+        return true;
+    };
     for init in candidates {
         let mut lexer = RustDiffLexer::with_initial(init);
-        for &(is_added, line) in hunk_post_lines.iter() {
+        for &(is_added, line) in hunk_post_lines {
             if lexer.lex_line_with_flag(line, is_added) {
-                hunk_post_lines.clear();
                 return true;
             }
             if lexer.is_invalid() {
@@ -182,21 +193,40 @@ fn flush_rust_hunk(hunk_post_lines: &mut Vec<(bool, &str)>, starts_at_line_one: 
             }
         }
     }
-    hunk_post_lines.clear();
     false
+}
+
+fn hunk_mentions_unsafe_or_ffi(hunk_post_lines: &[(bool, &str)]) -> bool {
+    const TOKENS: [&str; 10] = [
+        "unsafe",
+        "extern",
+        "link",
+        "windows_sys",
+        "winapi",
+        "libc",
+        "win32",
+        "filerenameinfoex",
+        "setfileinformationbyhandle",
+        "createfilew",
+    ];
+    hunk_post_lines.iter().any(|&(_, line)| {
+        let lower = line.to_ascii_lowercase();
+        TOKENS.iter().any(|tok| lower.contains(tok))
+    })
 }
 
 fn collect_candidate_initial_states(
     hunk_post_lines: &[(bool, &str)],
     starts_at_line_one: bool,
-) -> Vec<InitialLexState> {
+) -> Option<Vec<InitialLexState>> {
     let mut states = vec![InitialLexState::Code];
     if starts_at_line_one {
-        return states;
+        return Some(states);
     }
     let mut saw_quote = false;
     let mut raw_hashes = BTreeSet::new();
-    let mut block_closers = 0usize;
+    let mut block_balance: isize = 0;
+    let mut max_block_deficit: usize = 0;
     for &(_, line) in hunk_post_lines {
         let b = line.as_bytes();
         let mut i = 0;
@@ -207,16 +237,27 @@ fn collect_candidate_initial_states(
                 while i + 1 + hashes < b.len() && b[i + 1 + hashes] == b'#' {
                     hashes += 1;
                 }
-                if raw_hashes.len() < 16 {
-                    raw_hashes.insert(hashes);
-                }
+                raw_hashes.insert(hashes);
+            } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                block_balance = block_balance.saturating_add(1);
+                i += 2;
+                continue;
             } else if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
-                block_closers = block_closers.saturating_add(1);
+                block_balance = block_balance.saturating_sub(1);
+                if block_balance < 0 {
+                    max_block_deficit = max_block_deficit.max(block_balance.unsigned_abs());
+                }
                 i += 2;
                 continue;
             }
             i += 1;
         }
+    }
+    let extra_states = usize::from(saw_quote)
+        .saturating_add(raw_hashes.len())
+        .saturating_add(max_block_deficit);
+    if extra_states > MAX_HUNK_INITIAL_STATES {
+        return None;
     }
     if saw_quote {
         states.push(InitialLexState::InNormalString);
@@ -224,10 +265,10 @@ fn collect_candidate_initial_states(
             states.push(InitialLexState::InRawString(hashes));
         }
     }
-    for depth in 1..=block_closers.min(4) {
+    for depth in 1..=max_block_deficit {
         states.push(InitialLexState::InBlockComment(depth));
     }
-    states
+    Some(states)
 }
 
 fn detect_windows_requirement(text: &str) -> bool {

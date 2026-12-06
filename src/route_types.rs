@@ -66,7 +66,7 @@ pub struct PlaybookSpec {
     #[serde(default)]
     pub globs: Vec<String>,
     /// Preserved zero-egress sentinel reason discovered when loading this catalog (P1-1).
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_egress_reason: Option<String>,
 }
 
@@ -124,6 +124,10 @@ pub struct RouteResult {
     pub error: Option<String>,
 }
 
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Parsed `roles.json` configuration for fail-closed upward floor clamping.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RolesCatalog {
@@ -132,10 +136,10 @@ pub struct RolesCatalog {
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
     /// Distinguishes an absent default roles file from a loaded catalog.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub absent: bool,
     /// Preserved zero-egress sentinel reason discovered when loading this catalog (P1-1).
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_egress_reason: Option<String>,
 }
 

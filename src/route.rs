@@ -335,8 +335,7 @@ fn validate_and_parse_route_batch(
             .ok_or_else(|| format!("incomplete route batch: missing score answer {qid}"))?;
         if ans.kind != "score" {
             return Err(format!(
-                "invalid route batch: {qid} expected type 'score', got {:?}",
-                ans.kind
+                "invalid route batch: {qid} has unexpected answer type"
             ));
         }
         let Some(score) = ans.as_score() else {
@@ -344,7 +343,7 @@ fn validate_and_parse_route_batch(
         };
         if !score.is_finite() || !(0.0..=3.0).contains(&score) {
             return Err(format!(
-                "invalid route batch: {qid} score {score} outside finite 0..=3 range"
+                "invalid route batch: {qid} score outside finite 0..=3 range"
             ));
         }
         scores.push(PlaybookScore {
@@ -361,8 +360,7 @@ fn validate_and_parse_route_batch(
             .ok_or_else(|| format!("incomplete route batch: missing safety answer {qid}"))?;
         if ans.kind != "noul" || ans.as_bool().is_none() {
             return Err(format!(
-                "invalid route batch: {qid} expected type 'noul', got {:?}",
-                ans.kind
+                "invalid route batch: {qid} has unexpected answer type"
             ));
         }
         let Some(p_yes) = ans.probabilities.get("true").copied() else {
@@ -372,7 +370,7 @@ fn validate_and_parse_route_batch(
         };
         if !p_yes.is_finite() || !(0.0..=1.0).contains(&p_yes) {
             return Err(format!(
-                "invalid route batch: {qid} probability {p_yes} outside finite 0..=1 range"
+                "invalid route batch: {qid} probability outside finite 0..=1 range"
             ));
         }
         if p_yes >= NOUL_RISK_THRESHOLD {

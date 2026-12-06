@@ -175,6 +175,17 @@ pub(crate) struct LoadedPlaybooks {
     pub(crate) offline_reason: Option<String>,
 }
 
+fn parse_roles_file(path: &Path, offline: Option<String>) -> Result<RolesCatalog, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read roles file {}: {err}", path.display()))?;
+    let mut catalog: RolesCatalog = serde_json::from_str(&raw)
+        .map_err(|err| format!("invalid roles JSON {}: {err}", path.display()))?;
+    catalog.absent = false;
+    catalog.validate()?;
+    catalog.no_egress_reason = offline.or(catalog.no_egress_reason);
+    Ok(catalog)
+}
+
 /// Load and strictly validate a `RolesCatalog` from an explicit path or default
 /// `~/.config/crew/roles.json`, checking the actual resolved path for `.engram/no-egress`
 /// and preserving the sentinel decision on the returned `RolesCatalog` (P1-1).
@@ -182,30 +193,12 @@ pub(crate) fn load_roles_checked(explicit_path: Option<&Path>) -> Result<RolesCa
     if let Some(raw_path) = explicit_path {
         let path = expand_tilde_path(raw_path);
         let offline = check_no_egress_sentinel(&path).offline_reason();
-        let raw = fs::read_to_string(&path)
-            .map_err(|err| format!("failed to read roles file {}: {err}", path.display()))?;
-        let mut catalog: RolesCatalog = serde_json::from_str(&raw)
-            .map_err(|err| format!("invalid roles JSON {}: {err}", path.display()))?;
-        catalog.validate()?;
-        catalog.no_egress_reason = offline;
-        return Ok(catalog);
+        return parse_roles_file(&path, offline);
     }
     let default_path = expand_tilde(DEFAULT_ROLES_PATH);
     let offline = check_no_egress_sentinel(&default_path).offline_reason();
     match fs::symlink_metadata(&default_path) {
-        Ok(_) => {
-            let raw = fs::read_to_string(&default_path).map_err(|err| {
-                format!(
-                    "failed to read roles file {}: {err}",
-                    default_path.display()
-                )
-            })?;
-            let mut catalog: RolesCatalog = serde_json::from_str(&raw)
-                .map_err(|err| format!("invalid roles JSON {}: {err}", default_path.display()))?;
-            catalog.validate()?;
-            catalog.no_egress_reason = offline;
-            Ok(catalog)
-        }
+        Ok(_) => parse_roles_file(&default_path, offline),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let mut catalog = RolesCatalog::absent();
             catalog.no_egress_reason = offline;
@@ -375,12 +368,16 @@ fn load_playbooks_from_manifest(path: &Path) -> Result<Vec<PlaybookSpec>, String
             .to_owned();
         let tags = parse_string_list(obj.get("tags").or_else(|| obj.get("playbook_tags")));
         let globs = parse_string_list(obj.get("globs"));
+        let no_egress_reason = obj
+            .get("no_egress_reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         out.push(PlaybookSpec {
             id: id.to_owned(),
             description,
             tags,
             globs,
-            no_egress_reason: None,
+            no_egress_reason,
         });
     }
     if out.is_empty() {

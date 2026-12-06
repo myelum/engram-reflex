@@ -160,6 +160,9 @@ fn normalize_noul(obj: &serde_json::Map<String, Value>) -> Result<Answer, String
         .get("noul")
         .and_then(Value::as_f64)
         .ok_or_else(|| "noul answer missing numeric 'noul' field".to_owned())?;
+    if !p_true.is_finite() || !(0.0..=1.0).contains(&p_true) {
+        return Err("provider returned invalid noul probability".to_owned());
+    }
     let p_false = (1.0 - p_true).clamp(0.0, 1.0);
     let confidence = obj
         .get("confidence")
@@ -197,6 +200,9 @@ fn normalize_choice_or_score(
             .get("score")
             .and_then(Value::as_f64)
             .ok_or_else(|| "score answer missing numeric 'score' field".to_owned())?;
+        if !score.is_finite() {
+            return Err("provider returned invalid decision score".to_owned());
+        }
         AnswerValue::Score(score)
     };
     let legend = if kind == "score" {
