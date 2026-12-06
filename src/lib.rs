@@ -17,7 +17,11 @@ mod wire;
 pub mod workflows;
 
 pub use client::{Client, GEMINI_URL, OPENROUTER_URL};
-pub use config::{Config, DEFAULT_CONFIG_PATH, DEFAULT_SECRETS_FILE, Provider};
+pub use config::{
+    Config, DECIDE_BASE_URL_ENV, DECIDE_OFFLINE_ENV, DEFAULT_CONFIG_PATH, DEFAULT_SECRETS_FILE,
+    ENGRAM_RERANK_OFFLINE_ENV, NO_EGRESS_SENTINEL, Provider, find_no_egress_sentinel,
+    is_offline_env, is_truthy_flag, offline_env_reason_with_env, validate_base_url,
+};
 pub use envelope::{
     ENGRAM_ENVELOPE_VERSION, is_protected_memory, is_protected_tag, validate_engram_envelope,
 };
@@ -26,7 +30,7 @@ pub use rerank::{
     MAX_MEMORY_SNIPPET_CHARS, MemoryScore, RerankDryRunStats, RerankResult, RerankStats,
     rerank_engram,
 };
-pub use secret::{SecretString, load_api_key, redact_secrets};
+pub use secret::{SecretString, expand_tilde, expand_tilde_with_env, load_api_key, redact_secrets};
 pub use types::{
     Answer, AnswerValue, DecisionRequest, DecisionResponse, Question, normalize_questions,
 };

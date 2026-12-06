@@ -39,6 +39,7 @@ pub struct WorkflowOptions {
     pub model: Option<String>,
     pub timeout_ms: Option<u64>,
     pub dry_run: bool,
+    pub offline: bool,
 }
 
 /// Result of `review_risk` (flat JSON parity with `DecisionResponse` plus `truncated`).
@@ -75,7 +76,14 @@ pub fn triage_memory(
         model: opts.model.clone(),
         timeout_ms: opts.timeout_ms,
     };
-    Ok(client.decide(&req))
+    let effective_client;
+    let target = if opts.offline && !client.is_offline() {
+        effective_client = client.clone().with_offline(true);
+        &effective_client
+    } else {
+        client
+    };
+    Ok(target.decide(&req))
 }
 
 /// Score diff risk level, security/data-safety touch, and recommended review tier.
@@ -96,7 +104,14 @@ pub fn review_risk(
         model: opts.model.clone(),
         timeout_ms: opts.timeout_ms,
     };
-    let response = client.decide(&req);
+    let effective_client;
+    let target = if opts.offline && !client.is_offline() {
+        effective_client = client.clone().with_offline(true);
+        &effective_client
+    } else {
+        client
+    };
+    let response = target.decide(&req);
     Ok(ReviewRiskResponse {
         response,
         truncated,
@@ -133,7 +148,14 @@ pub fn check_ui(
         model: opts.model.clone(),
         timeout_ms: opts.timeout_ms,
     };
-    let response = client.decide(&req);
+    let effective_client;
+    let target = if opts.offline && !client.is_offline() {
+        effective_client = client.clone().with_offline(true);
+        &effective_client
+    } else {
+        client
+    };
+    let response = target.decide(&req);
     let (defects_detected, passed) = if response.ok {
         let defects: Vec<String> = DEFAULT_UI_CHECKS
             .iter()

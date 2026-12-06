@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
+use engram_reflex::secret::expand_tilde;
 use engram_reflex::{
-    Client, Config, DecisionRequest, Provider, Question, WorkflowOptions, check_ui, rerank_engram,
-    review_risk, triage_memory,
+    Client, Config, DecisionRequest, Provider, Question, WorkflowOptions, check_ui,
+    find_no_egress_sentinel, offline_env_reason_with_env, rerank_engram, review_risk,
+    triage_memory,
 };
 
 use crate::cli_io::{load_boot_packet, load_diff_input, read_text_arg};
@@ -27,6 +29,10 @@ pub struct Cli {
     /// Emit single-line compact JSON
     #[arg(long, global = true)]
     pub compact: bool,
+
+    /// Disable all outbound HTTP requests (zero-egress mode)
+    #[arg(long, global = true)]
+    pub offline: bool,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -69,6 +75,7 @@ impl RouteArgs {
             model: self.model.clone(),
             timeout_ms: self.timeout_ms,
             dry_run,
+            offline: false,
         }
     }
 }
@@ -198,10 +205,22 @@ pub enum Commands {
 pub fn execute_cli(cli: &Cli, injected_client: Option<&Client>) -> Result<(Value, i32), String> {
     let owned_client;
     let client = match injected_client {
-        Some(c) => c,
+        Some(c) => {
+            if let Some(reason) = resolve_offline_reason(cli, false) {
+                owned_client = c.clone().with_offline_reason(reason);
+                &owned_client
+            } else {
+                c
+            }
+        }
         None => {
             let cfg = Config::load(cli.config.as_deref())?;
-            owned_client = Client::new(cfg)?;
+            let cfg_offline = cfg.offline;
+            let mut created = Client::new(cfg)?;
+            if let Some(reason) = resolve_offline_reason(cli, cfg_offline) {
+                created = created.with_offline_reason(reason);
+            }
+            owned_client = created;
             &owned_client
         }
     };
@@ -209,6 +228,50 @@ pub fn execute_cli(cli: &Cli, injected_client: Option<&Client>) -> Result<(Value
     let value = dispatch(&cli.command, client)?;
     let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
     Ok((value, if ok { 0 } else { 1 }))
+}
+
+fn resolve_offline_reason(cli: &Cli, config_offline: bool) -> Option<String> {
+    if cli.offline {
+        return Some("offline mode enabled via --offline".to_owned());
+    }
+    if let Some(reason) = offline_env_reason_with_env(|name| std::env::var(name).ok()) {
+        return Some(reason);
+    }
+    if let Some(sentinel) = detect_command_no_egress_sentinel(&cli.command) {
+        return Some(format!(
+            "offline mode: zero-egress sentinel found at {}",
+            sentinel.display()
+        ));
+    }
+    if config_offline {
+        return Some("offline mode enabled via config".to_owned());
+    }
+    None
+}
+
+fn detect_command_no_egress_sentinel(command: &Commands) -> Option<PathBuf> {
+    match command {
+        Commands::RerankEngram {
+            root: Some(root_spec),
+            ..
+        } => {
+            if let Some(found) = find_no_egress_sentinel(&expand_tilde(root_spec)) {
+                return Some(found);
+            }
+        }
+        Commands::ReviewRisk {
+            repo: Some(repo_spec),
+            ..
+        } => {
+            if let Some(found) = find_no_egress_sentinel(&expand_tilde(repo_spec)) {
+                return Some(found);
+            }
+        }
+        _ => {}
+    }
+    std::env::current_dir()
+        .ok()
+        .and_then(|cwd| find_no_egress_sentinel(&cwd))
 }
 
 fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
@@ -455,5 +518,50 @@ mod tests {
         ])
         .expect("parse check-ui");
         assert!(matches!(ui.command, Commands::CheckUi { .. }));
+
+        let offline = Cli::try_parse_from([
+            "decide",
+            "--offline",
+            "rerank-engram",
+            "--boot-json",
+            "-",
+            "--task",
+            "Fix bug",
+        ])
+        .expect("parse offline");
+        assert!(offline.offline);
+    }
+
+    #[test]
+    fn detects_no_egress_sentinel_from_root_and_repo_flags() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join(".git")).expect("git");
+        std::fs::create_dir_all(tmp.path().join(".engram")).expect("engram dir");
+        std::fs::write(tmp.path().join(".engram/no-egress"), "").expect("sentinel");
+        let nested = tmp.path().join("crates/core");
+        std::fs::create_dir_all(&nested).expect("nested");
+
+        let rr = Cli::try_parse_from([
+            "decide",
+            "rerank-engram",
+            "--root",
+            nested.to_str().expect("utf8"),
+            "--task",
+            "Check",
+        ])
+        .expect("parse rr");
+        let found = detect_command_no_egress_sentinel(&rr.command).expect("sentinel via --root");
+        assert!(found.ends_with(".engram/no-egress"));
+
+        let rev = Cli::try_parse_from([
+            "decide",
+            "review-risk",
+            "--repo",
+            nested.to_str().expect("utf8"),
+        ])
+        .expect("parse rev");
+        let found_rev =
+            detect_command_no_egress_sentinel(&rev.command).expect("sentinel via --repo");
+        assert!(found_rev.ends_with(".engram/no-egress"));
     }
 }
