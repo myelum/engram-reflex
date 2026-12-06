@@ -326,41 +326,20 @@ pub(crate) fn is_rust_whitespace(ch: char) -> bool {
     ) || ch.is_whitespace()
 }
 
-const fn is_other_id_start(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{1885}' | '\u{1886}' | '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}'
-    )
-}
-
-const fn is_other_id_continue(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00B7}'
-            | '\u{0387}'
-            | '\u{1369}'..='\u{1371}'
-            | '\u{19DA}'
-            | '\u{0300}'..='\u{036F}'
-            | '\u{1AB0}'..='\u{1AFF}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{20D0}'..='\u{20FF}'
-            | '\u{FE20}'..='\u{FE2F}'
-    )
-}
-
-/// Return `true` when `ch` can start a Rust identifier (`_` + Unicode `Alphabetic` +
-/// all 6 UAX #31 `Other_ID_Start` scalars), covering 100% of `XID_Start` while strictly
-/// excluding all Unicode `Cf` format/bidi controls (`U+061C`, `U+2060`, `U+00AD`,
-/// `U+180E`, `U+206A`, `U+200E`, `U+200F`, `U+FEFF`, etc.).
+/// Return `true` when `ch` can start a Rust identifier (`_` or Unicode 17.0.0 UAX #31
+/// `XID_Start`), matching `rustc` / `unicode-ident` while strictly excluding all Unicode
+/// `Cf` format/bidi controls from identifier starts (`U+061C`, `U+2060`, `U+00AD`,
+/// `U+180E`, `U+206A`, `U+200C`, `U+200D`, `U+200E`, `U+200F`, `U+FEFF`, etc.).
 pub(crate) fn is_ident_start_char(ch: char) -> bool {
-    ch == '_' || ch.is_alphabetic() || is_other_id_start(ch)
+    ch == '_' || crate::unicode_xid::is_xid_start(ch)
 }
 
-/// Return `true` when `ch` can continue a Rust identifier (`_` + Unicode `Alphanumeric` +
-/// `Other_ID_Start` + `Other_ID_Continue`/combining marks), strictly excluding all Unicode
-/// `Cf` format/bidi controls and Rust `Pattern_White_Space`.
+/// Return `true` when `ch` can continue a Rust identifier (Unicode 17.0.0 UAX #31
+/// `XID_Continue`, including `_` and all valid combining marks such as `U+093C`),
+/// matching `rustc` / `unicode-ident` while excluding non-XID scalars (`U+00B2`,
+/// `U+309B`, non-joiner `Cf` controls, and Rust `Pattern_White_Space`).
 pub(crate) fn is_ident_continue_char(ch: char) -> bool {
-    ch == '_' || ch.is_alphanumeric() || is_other_id_start(ch) || is_other_id_continue(ch)
+    crate::unicode_xid::is_xid_continue(ch)
 }
 
 fn prev_char_is_ident_continue(line: &str, i: usize) -> bool {

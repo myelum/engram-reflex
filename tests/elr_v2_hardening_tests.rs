@@ -4941,3 +4941,122 @@ fn r16_p1_unicode_cf_format_controls_never_fuse_with_unsafe_or_extern() {
         );
     }
 }
+
+// ---------- Terra R17 P1 Regression Tests (Exact UAX #31 XID_Start / XID_Continue) ----------
+
+#[test]
+fn r17_p1_xid_continue_combining_marks_in_omitted_opener_foreign_blocks() {
+    let valid_continuations = [
+        ('\u{093C}', "DEVANAGARI SIGN NUKTA (exact R17 repro)"),
+        ('\u{0301}', "COMBINING ACUTE ACCENT"),
+        ('\u{09BE}', "BENGALI VOWEL SIGN AA"),
+        ('\u{00B7}', "MIDDLE DOT (Other_ID_Continue)"),
+        ('\u{30FB}', "KATAKANA MIDDLE DOT (Other_ID_Continue)"),
+        ('\u{200C}', "ZERO WIDTH NON-JOINER (rustc XID_Continue)"),
+        ('\u{200D}', "ZERO WIDTH JOINER (rustc XID_Continue)"),
+    ];
+    for (ch, label) in valid_continuations {
+        let diff = format!(
+            "@@ -40,3 +40,4 @@\n     fn existing();\n+    fn added();\n     a{ch}!();\n }}\n"
+        );
+        assert!(
+            extract_pr_v1_offline(&diff)
+                .expect("parse XID_Continue foreign block diff")
+                .uses_unsafe_ffi,
+            "valid XID_Continue U+{:04X} ({label}) MUST NOT break omitted-opener foreign block detection",
+            ch as u32
+        );
+    }
+}
+
+#[test]
+fn r17_p1_non_xid_and_cf_controls_rejected_precisely() {
+    // Non-XID scalars U+309B (not XID_Start) and U+00B2 (not XID_Continue) MUST NOT fuse with
+    // `unsafe` or `extern`, and non-joiner Cf controls MUST NOT fuse as prefixes or suffixes.
+    for prefix in [
+        '\u{309B}', '\u{309C}', '\u{00B2}', '\u{061C}', '\u{2060}', '\u{00AD}', '\u{180E}',
+        '\u{206A}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{FEFF}',
+    ] {
+        let unsafe_diff = format!("@@ -10,1 +10,2 @@\n+{prefix}unsafe {{ danger(); }}\n");
+        assert!(
+            extract_pr_v1_offline(&unsafe_diff)
+                .expect("parse prefix unsafe diff")
+                .uses_unsafe_ffi,
+            "non-XID_Start U+{:04X} MUST NOT fuse as prefix onto `unsafe`",
+            prefix as u32
+        );
+        let extern_diff = format!("@@ -10,1 +10,2 @@\n+{prefix}extern \"C\" {{ fn f(); }}\n");
+        assert!(
+            extract_pr_v1_offline(&extern_diff)
+                .expect("parse prefix extern diff")
+                .uses_unsafe_ffi,
+            "non-XID_Start U+{:04X} MUST NOT fuse as prefix onto `extern`",
+            prefix as u32
+        );
+    }
+    for non_continue in [
+        '\u{00B2}', '\u{309B}', '\u{309C}', '\u{061C}', '\u{2060}', '\u{00AD}', '\u{180E}',
+        '\u{206A}',
+    ] {
+        // Because `non_continue` is NOT XID_Continue, `a{ch}unsafe` MUST split at `{ch}` and
+        // still detect the following `unsafe { danger(); }` block.
+        let split_diff =
+            format!("@@ -10,1 +10,2 @@\n+let x = a{non_continue}unsafe {{ danger(); }};\n");
+        assert!(
+            extract_pr_v1_offline(&split_diff)
+                .expect("parse non-XID_Continue split diff")
+                .uses_unsafe_ffi,
+            "non-XID_Continue U+{:04X} MUST NOT bridge `a` and `unsafe` into one identifier",
+            non_continue as u32
+        );
+    }
+    // Non-XID scalars U+309B (not XID_Start) and U+00B2 (not XID_Continue) are rejected as
+    // identifiers in omitted-opener foreign blocks (matching `rustc`).
+    for bad_macro in ["\u{309B}!();", "a\u{00B2}!();"] {
+        let diff = format!(
+            "@@ -40,3 +40,4 @@\n     fn existing();\n+    fn added();\n     {bad_macro}\n }}\n"
+        );
+        assert!(
+            !extract_pr_v1_offline(&diff)
+                .expect("parse non-XID macro diff")
+                .uses_unsafe_ffi,
+            "non-XID macro `{bad_macro}` MUST NOT be treated as a valid Rust identifier"
+        );
+    }
+}
+
+#[test]
+fn r17_p1_valid_unicode_idents_preserved_and_safe_bindings_stay_clean() {
+    for ident in [
+        "\u{2118}",
+        "r#\u{2118}",
+        "ffi::r#\u{2118}",
+        "\u{212E}",
+        "café",
+        "r#café",
+    ] {
+        let diff = format!(
+            "@@ -40,3 +40,4 @@\n     fn existing();\n+    fn added();\n     {ident}!();\n }}\n"
+        );
+        assert!(
+            extract_pr_v1_offline(&diff)
+                .expect("parse valid unicode foreign block diff")
+                .uses_unsafe_ffi,
+            "valid Rust identifier `{ident}` in omitted-opener foreign block MUST detect"
+        );
+    }
+    for safe_line in [
+        "let café = 1;",
+        "let a\u{093C} = 1;",
+        "let \u{2118} = 1;",
+        "let \u{212E} = 1;",
+    ] {
+        let diff = format!("@@ -10,1 +10,2 @@\n fn safe() {{\n+    {safe_line}\n }}\n");
+        assert!(
+            !extract_pr_v1_offline(&diff)
+                .expect("parse safe unicode binding diff")
+                .uses_unsafe_ffi,
+            "safe Unicode binding `{safe_line}` MUST stay uses_unsafe_ffi=false"
+        );
+    }
+}

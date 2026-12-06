@@ -35,6 +35,7 @@ pub mod secret;
 mod sha256;
 mod toml_scan;
 pub mod types;
+mod unicode_xid;
 mod wire;
 pub mod workflows;
 
