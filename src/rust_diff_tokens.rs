@@ -336,22 +336,23 @@ fn is_unicode_format_or_bidi(ch: char) -> bool {
     )
 }
 
-/// Return `true` when `ch` can start a Rust identifier (`_` or Unicode `Alphabetic`,
-/// strictly excluding Rust `Pattern_White_Space`, bidi/format controls, and punctuation).
-pub(crate) fn is_ident_start_char(ch: char) -> bool {
-    ch == '_' || ch.is_alphabetic()
+fn is_non_ascii_ident_char(ch: char) -> bool {
+    !ch.is_ascii() && !is_rust_whitespace(ch) && !ch.is_control() && !is_unicode_format_or_bidi(ch)
 }
 
-/// Return `true` when `ch` can continue a Rust identifier (`_`, Unicode `Alphanumeric`,
-/// or non-ASCII combining mark, strictly excluding Rust `Pattern_White_Space`, controls,
-/// and bidi/format characters).
+/// Return `true` when `ch` can start a Rust identifier (superset of 100% of UAX #31
+/// `XID_Start`, including `Other_ID_Start` such as `℘`/`℮`/`゛`/`゜`, while strictly
+/// excluding all ASCII punctuation/digits, Rust `Pattern_White_Space`, controls, and
+/// bidi/format characters; every Rust delimiter/operator is pure ASCII).
+pub(crate) fn is_ident_start_char(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_' || is_non_ascii_ident_char(ch)
+}
+
+/// Return `true` when `ch` can continue a Rust identifier (superset of 100% of UAX #31
+/// `XID_Continue`, strictly excluding ASCII punctuation, Rust `Pattern_White_Space`,
+/// controls, and bidi/format characters).
 pub(crate) fn is_ident_continue_char(ch: char) -> bool {
-    ch == '_'
-        || ch.is_alphanumeric()
-        || (!ch.is_ascii()
-            && !is_rust_whitespace(ch)
-            && !ch.is_control()
-            && !is_unicode_format_or_bidi(ch))
+    ch.is_ascii_alphanumeric() || ch == '_' || is_non_ascii_ident_char(ch)
 }
 
 fn prev_char_is_ident_continue(line: &str, i: usize) -> bool {

@@ -4866,3 +4866,47 @@ fn r14_p1_rust_pattern_whitespace_directional_marks_and_bom_cannot_evade_detecti
             .uses_unsafe_ffi
     );
 }
+
+// ---------- Terra R15 P1 Regression Tests (UAX #31 Other_ID_Start) ----------
+
+#[test]
+fn r15_p1_uax31_other_id_start_identifiers_in_extern_blocks() {
+    let must_detect = [
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            "     \u{2118}!();\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            "     r#\u{2118}!();\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            "     ffi::r#\u{2118}!();\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            "     \u{212E}!();\n",
+            " }\n",
+        ),
+    ];
+    for diff in must_detect {
+        assert!(
+            extract_pr_v1_offline(diff)
+                .expect("parse Other_ID_Start diff")
+                .uses_unsafe_ffi,
+            "UAX #31 Other_ID_Start macro in omitted-opener extern block MUST be detected:\n{diff}"
+        );
+    }
+}
