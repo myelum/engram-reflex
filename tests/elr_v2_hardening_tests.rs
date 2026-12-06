@@ -4646,3 +4646,92 @@ fn r11_p1_2_fail_closed_ambiguity_policy_and_safe_macro_function_bodies() {
         );
     }
 }
+
+// ---------- Terra R12 P1 Regression Tests (Raw Identifiers `r#ident`) ----------
+
+#[test]
+fn r12_p1_raw_identifiers_in_extern_macros_items_and_safe_code() {
+    let must_detect = [
+        // Exact Terra R12 repro: `r#gen!();` after `+ fn added();`
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            "     r#gen!();\n",
+            " }\n",
+        ),
+        // `r#gen!();` before `+ fn added();`
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     r#gen!();\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            " }\n",
+        ),
+        // Path-qualified raw-identifier macros (`path::r#gen!();` and `::r#foo::r#gen!();`)
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            "     path::r#gen!();\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            "     ::r#foo::r#gen!();\n",
+            " }\n",
+        ),
+        // Foreign fn/static/type declarations with raw-identifier names and attributes
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     #[r#allow(dead_code)]\n",
+            "     fn existing();\n",
+            "+    fn r#type(r#self: i32);\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing();\n",
+            "+    static r#match: i32;\n",
+            " }\n",
+        ),
+        // Rust 2024 raw lifetime in foreign fn generics
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing();\n",
+            "+    fn with_raw_lt<'r#gen>(p: &'r#gen u8);\n",
+            " }\n",
+        ),
+    ];
+    for diff in must_detect {
+        assert!(
+            extract_pr_v1_offline(diff)
+                .expect("parse raw-ident extern diff")
+                .uses_unsafe_ffi,
+            "raw-identifier macro/item inside omitted-opener extern block MUST be detected:\n{diff}"
+        );
+    }
+
+    let must_stay_safe = [
+        // Raw identifier `r#unsafe` is NOT keyword `unsafe`
+        "@@ -10,1 +10,2 @@\n+let r#unsafe = 1;\n",
+        "@@ -10,1 +10,2 @@\n+let s = r#unsafe { field: 1 };\n",
+        // Raw-identifier macro alone in normal function body (no foreign decls)
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     r#gen!();\n",
+            "+    path::r#gen!();\n",
+            " }\n",
+        ),
+    ];
+    for diff in must_stay_safe {
+        assert!(
+            !extract_pr_v1_offline(diff)
+                .expect("parse safe raw-ident diff")
+                .uses_unsafe_ffi,
+            "raw identifier `r#unsafe` or standalone macro body MUST stay false:\n{diff}"
+        );
+    }
+}

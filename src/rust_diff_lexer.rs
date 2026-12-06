@@ -8,9 +8,8 @@
 use crate::rust_diff_string::{StringCloseResult, StringKind, StringMode, StringScanner};
 use crate::rust_diff_tokens::{
     advance_block_comment, is_ffi_attr, is_ffi_ident, is_ident_byte, is_ident_start,
-    is_post_string_delimiter_byte, is_post_string_keyword, is_raw_ident_prefix,
-    is_value_introducer_byte, is_value_introducer_ident, looks_like_in_hunk_string_opener,
-    match_char_or_byte_literal,
+    is_post_string_delimiter_byte, is_post_string_keyword, is_value_introducer_byte,
+    is_value_introducer_ident, looks_like_in_hunk_string_opener, match_char_or_byte_literal,
 };
 use crate::rust_foreign_block::ForeignBlockTracker;
 
@@ -206,14 +205,26 @@ impl RustDiffLexer {
                 continue;
             }
             if is_ident_start(b[i]) {
-                let start = i;
-                i += 1;
-                while i < b.len() && is_ident_byte(b[i]) {
+                let after_apos = i > 0 && b[i - 1] == b'\'';
+                let (ident, is_raw) = if b[i] == b'r'
+                    && i + 2 < b.len()
+                    && b[i + 1] == b'#'
+                    && is_ident_start(b[i + 2])
+                {
+                    let raw_start = i + 2;
+                    i = raw_start + 1;
+                    while i < b.len() && is_ident_byte(b[i]) {
+                        i += 1;
+                    }
+                    (&line[raw_start..i], true)
+                } else {
+                    let start = i;
                     i += 1;
-                }
-                let ident = &line[start..i];
-                let after_apos = start > 0 && b[start - 1] == b'\'';
-                let is_raw = is_raw_ident_prefix(b, start);
+                    while i < b.len() && is_ident_byte(b[i]) {
+                        i += 1;
+                    }
+                    (&line[start..i], false)
+                };
                 found |= self.note_code_token(
                     !after_apos && !is_raw && is_post_string_keyword(ident),
                     record_unsafe,
@@ -369,9 +380,9 @@ impl RustDiffLexer {
             self.prev = PrevToken::None;
             return from_added || record_unsafe;
         }
-        if !is_raw
-            && let PrevToken::AttrOpen { from_added } = self.prev
+        if let PrevToken::AttrOpen { from_added } = self.prev
             && is_ffi_attr(ident)
+            && (!is_raw || ident != "unsafe")
         {
             self.prev = PrevToken::None;
             return from_added || record_unsafe;

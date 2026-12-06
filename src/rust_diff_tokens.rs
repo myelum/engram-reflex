@@ -226,14 +226,6 @@ pub(crate) fn is_post_string_keyword(ident: &str) -> bool {
     matches!(ident, "as" | "if" | "else")
 }
 
-/// Return `true` when `b[start..]` is preceded immediately by a raw-identifier `r#` prefix.
-pub(crate) fn is_raw_ident_prefix(b: &[u8], start: usize) -> bool {
-    start >= 2
-        && b[start - 2] == b'r'
-        && b[start - 1] == b'#'
-        && (start == 2 || !is_ident_byte(b[start - 3]))
-}
-
 pub(crate) fn match_raw_string_open(b: &[u8], i: usize) -> Option<(usize, usize)> {
     let prefix_len = if b[i] == b'r' {
         1
