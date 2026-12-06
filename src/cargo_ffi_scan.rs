@@ -308,6 +308,23 @@ impl CargoTomlScanner {
 }
 
 /// Evaluate a unified diff hunk's post-image lines for `Cargo.toml` (P1-5, P2-1).
+///
+/// When `starts_at_line_one` is `true` (complete-file diff / hunk starting at line 1), the
+/// scanner starts strictly in `TomlStrState::None` so multiline strings opened in context
+/// (e.g. `description = """`) deterministically suppress enclosed prose.
+///
+/// For isolated mid-file hunks (`starts_at_line_one == false`) that contain `"""` or `'''`
+/// with no closing delimiter visible in the hunk, the hunk alone is inherently ambiguous:
+/// a context line such as `description = """` followed by `+[dependencies]` and
+/// `+windows-sys = "1"` is syntactically compatible with both (a) prose inside a multiline
+/// description whose closer lies after the hunk, and (b) the closing `"""` of an earlier
+/// pre-hunk multiline string followed by real added dependencies. Because `pr.v1`
+/// `uses_unsafe_ffi` is a safety-critical fail-closed gate and the offline scanner receives
+/// only the diff text (no filesystem full-file read), this scanner intentionally treats that
+/// ambiguity as conservative uncertainty and evaluates speculative pre-hunk multiline states
+/// (`MultilineBasic` / `MultilineLiteral`), reporting `true` when any valid pre-hunk state
+/// parses an added FFI dependency. Full-file diff context (starting at line 1) or including
+/// the closing delimiter in the hunk resolves the ambiguity deterministically.
 pub(crate) fn scan_cargo_toml_hunk(
     hunk_post_lines: &[(bool, &str)],
     starts_at_line_one: bool,

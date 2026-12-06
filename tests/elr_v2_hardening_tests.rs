@@ -3528,3 +3528,411 @@ fn r7_p2_1_http_diagnostics_emit_static_categories_without_numeric_status() {
         );
     }
 }
+
+// ---------- Terra R8 P1-1..P1-3 & P2-1 Regression Tests ----------
+
+#[test]
+fn r8_p1_1_mutating_verified_playbook_or_roles_invalidates_provenance_zero_sockets() {
+    let probe = ZeroSocketProbe::start();
+    let root = TempDir::new().expect("tempdir");
+    let protected = root.path().join("protected-repo");
+    let open = root.path().join("open-repo");
+    std::fs::create_dir_all(protected.join(".git")).expect("prot git");
+    std::fs::create_dir_all(protected.join(".engram")).expect("engram");
+    std::fs::write(protected.join(".engram/no-egress"), "").expect("sentinel");
+    std::fs::create_dir_all(open.join(".git")).expect("open git");
+
+    let prot_pb_dir = protected.join("playbooks");
+    std::fs::create_dir_all(&prot_pb_dir).expect("pb dir");
+    std::fs::write(
+        prot_pb_dir.join("secret-runbook.md"),
+        "# Secret Runbook\nConfidential internal mitigation instructions.\n",
+    )
+    .expect("pb md");
+
+    let open_roles_path = open.join("roles.json");
+    std::fs::write(
+        &open_roles_path,
+        serde_json::to_string(&sample_roles()).expect("roles json"),
+    )
+    .expect("write open roles");
+    let verified_roles = load_roles_catalog(Some(&open_roles_path)).expect("load open roles");
+    assert!(verified_roles.is_egress_allowed());
+
+    let live_client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(probe.url("/api/alpha/decisions"), probe.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new("or-key-123456"));
+
+    // 1. Exact Terra R8 repro: copy protected playbook's description and tags into a built-in PlaybookSpec
+    let protected_pbs = load_playbooks(None, Some(&prot_pb_dir)).expect("load protected playbooks");
+    let mut tampered_pbs = builtin_playbooks();
+    assert!(tampered_pbs[0].is_egress_allowed());
+    tampered_pbs[0].description = protected_pbs[0].description.clone();
+    tampered_pbs[0].tags = protected_pbs[0].tags.clone();
+    assert!(
+        !tampered_pbs[0].is_egress_allowed(),
+        "mutating description/tags on a verified built-in playbook MUST invalidate provenance"
+    );
+    let r_copied = route_with_catalogs(
+        &live_client,
+        "Run internal mitigation audit",
+        &tampered_pbs,
+        &verified_roles,
+        &RouteOptions::default(),
+        Instant::now(),
+    )
+    .expect("tampered built-in playbook MUST fail closed offline");
+    assert!(r_copied.offline);
+    assert_eq!(r_copied.backend, RouteBackend::OfflineRust);
+
+    // 2. Mutating id or globs individually MUST also invalidate provenance
+    let mut id_tampered = builtin_playbooks();
+    id_tampered[0].id = "secret-id".to_owned();
+    assert!(!id_tampered[0].is_egress_allowed());
+
+    let mut glob_tampered = builtin_playbooks();
+    glob_tampered[0].globs.push("secrets/**".to_owned());
+    assert!(!glob_tampered[0].is_egress_allowed());
+
+    // 3. Mutating verified RolesCatalog (roles or aliases) MUST invalidate provenance & dial zero sockets
+    let mut roles_tampered = verified_roles.clone();
+    roles_tampered
+        .aliases
+        .insert("secret-alias".to_owned(), "researcher".to_owned());
+    assert!(
+        !roles_tampered.is_egress_allowed(),
+        "mutating aliases on verified RolesCatalog MUST invalidate provenance"
+    );
+    let r_roles = route_with_catalogs(
+        &live_client,
+        "Check tampered roles catalog",
+        &builtin_playbooks(),
+        &roles_tampered,
+        &RouteOptions::default(),
+        Instant::now(),
+    )
+    .expect("tampered roles catalog MUST fail closed offline");
+    assert!(r_roles.offline);
+    assert_eq!(r_roles.backend, RouteBackend::OfflineRust);
+
+    let mut role_entry_tampered = verified_roles;
+    role_entry_tampered
+        .roles
+        .get_mut("researcher")
+        .expect("researcher role")
+        .edits = true;
+    assert!(
+        !role_entry_tampered.is_egress_allowed(),
+        "mutating role entry fields MUST invalidate provenance"
+    );
+
+    assert_eq!(
+        probe.hits(),
+        0,
+        "mutated verified catalogs MUST emit zero sockets"
+    );
+}
+
+#[test]
+fn r8_p1_2_later_opener_with_punctuation_does_not_discard_prehunk_unsafe() {
+    let must_detect = [
+        // Exact Terra R8 repro: pre-hunk close `";`, added `+unsafe {}`, later opener `let s = ";`
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " \";\n",
+            "+unsafe {}\n",
+            " let s = \";\n",
+        ),
+        // Later opener inside function call starting with closing punctuation
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " \";\n",
+            "+unsafe {}\n",
+            " foo(\");\n",
+        ),
+        // Later opener on next line after value introducer `(`
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,4 @@\n",
+            " \";\n",
+            "+unsafe {}\n",
+            " println!(\n",
+            "     \";\n",
+        ),
+        // Pre-hunk raw string close followed by `+unsafe {}` and later raw opener starting with `;`
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " \"#;\n",
+            "+unsafe {}\n",
+            " let r = r#\";\n",
+        ),
+        // Pre-hunk raw close in macro without later string
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " \"#\n",
+            "+unsafe {}\n",
+        ),
+    ];
+    for diff in must_detect {
+        assert!(
+            extract_pr_v1_offline(diff)
+                .expect("parse unsafe diff")
+                .uses_unsafe_ffi,
+            "real pre-hunk string close + unsafe MUST NOT be discarded by later opener:\n{diff}"
+        );
+    }
+
+    let must_stay_safe = [
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,3 +10,4 @@\n",
+            " let s = \"\n",
+            "+unsafe {}\n",
+            " \";\n",
+        ),
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,3 +10,4 @@\n",
+            " let r = r#\"\n",
+            "+unsafe {}\n",
+            " \"#;\n",
+        ),
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,3 +10,4 @@\n",
+            " log(\"\n",
+            "+unsafe {}\n",
+            " \");\n",
+        ),
+    ];
+    for diff in must_stay_safe {
+        assert!(
+            !extract_pr_v1_offline(diff)
+                .expect("parse safe diff")
+                .uses_unsafe_ffi,
+            "context-opened string enclosing `+unsafe {{}}` MUST stay false:\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r8_p1_3_escaped_and_non_rust_extern_abi_literals_detected() {
+    let must_detect = [
+        // Exact Terra R8 repro: added `extern "\x43" fn new() {}`
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            "+extern \"\\x43\" fn new() {}\n",
+        ),
+        // Unchanged escaped ABI literal followed by added `fn`
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " extern \"\\x43\"\n",
+            "+fn new() {}\n",
+        ),
+        // Unchanged escaped ABI literal followed by added `{ ... }` foreign block
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -10,2 +10,4 @@\n",
+            " extern \"\\x43\"\n",
+            "+{\n",
+            "+    fn raw_sym();\n",
+            "+}\n",
+        ),
+        // Unicode escape `\u{43}` -> `"C"`
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            "+extern \"\\u{43}\" fn new() {}\n",
+        ),
+        // Unicode escape with underscore separator `\u{00_43}-unwind`
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            "+extern \"\\u{00_43}-unwind\" fn new() {}\n",
+        ),
+        // Line-continued escaped ABI across lines
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -10,2 +10,4 @@\n",
+            " extern \"\\\n",
+            "    C\"\n",
+            "+fn new() {}\n",
+        ),
+        // Any valid non-"Rust" ABI (e.g. `efiapi`) fails closed as FFI
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            "+extern \"efiapi\" fn efi_main() {}\n",
+        ),
+        // Undecodable escape in ABI literal fails closed as FFI
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            "+extern \"\\z\" fn bogus() {}\n",
+        ),
+    ];
+    for diff in must_detect {
+        assert!(
+            extract_pr_v1_offline(diff)
+                .expect("parse escaped extern diff")
+                .uses_unsafe_ffi,
+            "escaped or non-Rust extern ABI MUST be detected:\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r8_p1_3_explicit_rust_abi_literals_remain_non_ffi() {
+    let must_stay_safe = [
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            "+extern \"Rust\" fn ok() {}\n",
+        ),
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            "+extern \"\\x52ust\" fn ok_escaped() {}\n",
+        ),
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,1 +1,3 @@\n",
+            "+extern \"R\\\n",
+            "+    ust\" fn ok_cont() {}\n",
+        ),
+    ];
+    for diff in must_stay_safe {
+        assert!(
+            !extract_pr_v1_offline(diff)
+                .expect("parse Rust ABI diff")
+                .uses_unsafe_ffi,
+            "explicit Rust ABI MUST stay non-FFI:\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r8_p2_1_cargo_toml_complete_file_context_resolves_multiline_ambiguity() {
+    // 1. Complete-file diff with closing `"""` visible: prose inside `description = """` -> false
+    let complete_enclosed_with_closer = concat!(
+        "diff --git a/Cargo.toml b/Cargo.toml\n",
+        "--- a/Cargo.toml\n",
+        "+++ b/Cargo.toml\n",
+        "@@ -1,4 +1,6 @@\n",
+        " [package]\n",
+        " name = \"demo\"\n",
+        " description = \"\"\"\n",
+        "+[dependencies]\n",
+        "+windows-sys = \"1\"\n",
+        " \"\"\"\n",
+    );
+    assert!(
+        !extract_pr_v1_offline(complete_enclosed_with_closer)
+            .expect("complete enclosed with closer")
+            .uses_unsafe_ffi,
+        "complete-file diff enclosing prose inside `description = \"\"\"...\"\"\"` MUST stay false"
+    );
+
+    // 2. Complete-file diff where `description = """` closes after the hunk -> still false
+    let complete_enclosed_unclosed = concat!(
+        "diff --git a/Cargo.toml b/Cargo.toml\n",
+        "--- a/Cargo.toml\n",
+        "+++ b/Cargo.toml\n",
+        "@@ -1,3 +1,5 @@\n",
+        " [package]\n",
+        " name = \"demo\"\n",
+        " description = \"\"\"\n",
+        "+[dependencies]\n",
+        "+windows-sys = \"1\"\n",
+    );
+    assert!(
+        !extract_pr_v1_offline(complete_enclosed_unclosed)
+            .expect("complete enclosed unclosed")
+            .uses_unsafe_ffi,
+        "complete-file diff starting at line 1 MUST resolve `description = \"\"\"` as prose"
+    );
+
+    // 3. Complete-file diff where `description = """` actually closes an earlier multiline string -> true
+    let complete_real_dep_after_close = concat!(
+        "diff --git a/Cargo.toml b/Cargo.toml\n",
+        "--- a/Cargo.toml\n",
+        "+++ b/Cargo.toml\n",
+        "@@ -1,5 +1,7 @@\n",
+        " [package]\n",
+        " name = \"demo\"\n",
+        " notes = \"\"\"\n",
+        " example:\n",
+        " description = \"\"\"\n",
+        "+[dependencies]\n",
+        "+windows-sys = \"1\"\n",
+    );
+    assert!(
+        extract_pr_v1_offline(complete_real_dep_after_close)
+            .expect("complete real dep after close")
+            .uses_unsafe_ffi,
+        "complete-file diff with real `[dependencies]` after closing `\"\"\"` MUST be true"
+    );
+
+    // 4. Mid-file hunk with closing `"""` visible resolves prose deterministically -> false
+    let midfile_enclosed_with_closer = concat!(
+        "diff --git a/Cargo.toml b/Cargo.toml\n",
+        "--- a/Cargo.toml\n",
+        "+++ b/Cargo.toml\n",
+        "@@ -10,2 +10,4 @@\n",
+        " description = \"\"\"\n",
+        "+[dependencies]\n",
+        "+windows-sys = \"1\"\n",
+        " \"\"\"\n",
+    );
+    assert!(
+        !extract_pr_v1_offline(midfile_enclosed_with_closer)
+            .expect("midfile enclosed with closer")
+            .uses_unsafe_ffi,
+        "mid-file hunk with closing `\"\"\"` visible MUST suppress enclosed prose"
+    );
+}

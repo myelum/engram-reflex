@@ -7,6 +7,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::sha256::Sha256;
+
 /// Ordered effort / capability tier (strictly monotonic for upward-only clamping).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -56,15 +58,18 @@ impl FromStr for Tier {
     }
 }
 
-/// Non-serialized trust boundary for preloaded catalogs passed to `route_with_catalogs`.
+/// Non-serialized, content-bound trust boundary for preloaded catalogs passed to
+/// `route_with_catalogs`.
 ///
 /// Any `PlaybookSpec` or `RolesCatalog` produced by `serde::Deserialize` defaults to `Untrusted`,
-/// so altered, stripped, or legacy serialized catalogs always fail closed to offline execution.
+/// and any external mutation of egress-bearing fields (`id`, `description`, `tags`, `globs`,
+/// `roles`, `aliases`) invalidates the embedded SHA-256 content digest so `is_egress_allowed()`
+/// fails closed to offline execution with zero sockets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum CatalogProvenance {
     #[default]
     Untrusted,
-    Verified,
+    Verified([u8; 32]),
 }
 
 /// Candidate playbook descriptor loaded from `route-manifest.json`, directory, or built-ins.
@@ -90,9 +95,50 @@ impl PlaybookSpec {
         self.no_egress_reason.as_deref()
     }
 
-    /// Return `true` only when constructed by a verified crate loader with no egress block.
+    /// Return `true` only when constructed by a verified crate loader, unmodified since loading,
+    /// and free of any `.engram/no-egress` sentinel block.
     pub fn is_egress_allowed(&self) -> bool {
-        self.provenance == CatalogProvenance::Verified && self.no_egress_reason.is_none()
+        self.no_egress_reason.is_none()
+            && self.provenance == CatalogProvenance::Verified(self.content_digest())
+    }
+
+    pub(crate) fn new_verified(
+        id: String,
+        description: String,
+        tags: Vec<String>,
+        globs: Vec<String>,
+        no_egress_reason: Option<String>,
+    ) -> Self {
+        let mut spec = Self {
+            id,
+            description,
+            tags,
+            globs,
+            no_egress_reason,
+            provenance: CatalogProvenance::Untrusted,
+        };
+        spec.mark_verified();
+        spec
+    }
+
+    pub(crate) fn mark_verified(&mut self) {
+        self.provenance = CatalogProvenance::Verified(self.content_digest());
+    }
+
+    pub(crate) fn content_digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update_len_prefixed(b"engram-reflex:playbook-spec:v1");
+        h.update_len_prefixed(self.id.as_bytes());
+        h.update_len_prefixed(self.description.as_bytes());
+        h.update_u64(u64::try_from(self.tags.len()).unwrap_or(u64::MAX));
+        for tag in &self.tags {
+            h.update_len_prefixed(tag.as_bytes());
+        }
+        h.update_u64(u64::try_from(self.globs.len()).unwrap_or(u64::MAX));
+        for glob in &self.globs {
+            h.update_len_prefixed(glob.as_bytes());
+        }
+        h.finalize()
     }
 }
 
@@ -171,13 +217,15 @@ pub struct RolesCatalog {
 impl RolesCatalog {
     /// Construct an absent-catalog marker (triggers fail-closed conservative `Tier::High` floor).
     pub fn absent() -> Self {
-        Self {
+        let mut catalog = Self {
             roles: BTreeMap::new(),
             aliases: BTreeMap::new(),
             absent: true,
             no_egress_reason: None,
-            provenance: CatalogProvenance::Verified,
-        }
+            provenance: CatalogProvenance::Untrusted,
+        };
+        catalog.mark_verified();
+        catalog
     }
 
     /// Return `true` when this catalog was loaded (not an absent default file).
@@ -195,9 +243,47 @@ impl RolesCatalog {
         self.no_egress_reason.as_deref()
     }
 
-    /// Return `true` only when constructed by a verified crate loader with no egress block.
+    /// Return `true` only when constructed by a verified crate loader, unmodified since loading,
+    /// and free of any `.engram/no-egress` sentinel block.
     pub fn is_egress_allowed(&self) -> bool {
-        self.provenance == CatalogProvenance::Verified && self.no_egress_reason.is_none()
+        self.no_egress_reason.is_none()
+            && self.provenance == CatalogProvenance::Verified(self.content_digest())
+    }
+
+    pub(crate) fn mark_verified(&mut self) {
+        self.provenance = CatalogProvenance::Verified(self.content_digest());
+    }
+
+    pub(crate) fn content_digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update_len_prefixed(b"engram-reflex:roles-catalog:v1");
+        h.update_u8(u8::from(self.absent));
+        h.update_u64(u64::try_from(self.roles.len()).unwrap_or(u64::MAX));
+        for (name, entry) in &self.roles {
+            h.update_len_prefixed(name.as_bytes());
+            h.update_u8(u8::from(entry.edits));
+            h.update_u64(u64::try_from(entry.pool.len()).unwrap_or(u64::MAX));
+            for pool_entry in &entry.pool {
+                h.update_len_prefixed(pool_entry.effort.as_bytes());
+                match &pool_entry.when {
+                    Some(when_clause) => {
+                        h.update_u8(1);
+                        h.update_len_prefixed(when_clause.as_bytes());
+                    }
+                    None => h.update_u8(0),
+                }
+            }
+            h.update_u64(u64::try_from(entry.efforts.len()).unwrap_or(u64::MAX));
+            for effort in &entry.efforts {
+                h.update_len_prefixed(effort.as_bytes());
+            }
+        }
+        h.update_u64(u64::try_from(self.aliases.len()).unwrap_or(u64::MAX));
+        for (alias, target) in &self.aliases {
+            h.update_len_prefixed(alias.as_bytes());
+            h.update_len_prefixed(target.as_bytes());
+        }
+        h.finalize()
     }
 
     /// Strictly validate that `roles.json` is non-empty, all pool/effort tiers are valid,
@@ -209,7 +295,7 @@ impl RolesCatalog {
                     "invalid roles.json: absent catalog cannot contain roles or aliases".to_owned(),
                 );
             }
-            if self.provenance != CatalogProvenance::Verified {
+            if self.provenance != CatalogProvenance::Verified(self.content_digest()) {
                 return Err("invalid roles.json: untrusted absent catalog marker".to_owned());
             }
             return Ok(());

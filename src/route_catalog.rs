@@ -7,7 +7,6 @@ use serde_json::Value;
 
 use crate::egress::check_no_egress_sentinel;
 use crate::route::{PlaybookSpec, RouteOptions};
-use crate::route_types::CatalogProvenance;
 pub use crate::route_types::{RoleEntry, RolePoolEntry, RolesCatalog};
 use crate::secret::{expand_tilde, expand_tilde_path};
 
@@ -184,7 +183,7 @@ fn parse_roles_file(path: &Path, offline: Option<String>) -> Result<RolesCatalog
     catalog.absent = false;
     catalog.validate()?;
     catalog.no_egress_reason = offline.or(catalog.no_egress_reason);
-    catalog.provenance = CatalogProvenance::Verified;
+    catalog.mark_verified();
     Ok(catalog)
 }
 
@@ -317,13 +316,14 @@ fn stamp_playbooks_no_egress(playbooks: &mut [PlaybookSpec], reason: Option<&str
 pub fn builtin_playbooks() -> Vec<PlaybookSpec> {
     BUILTIN_PLAYBOOKS
         .iter()
-        .map(|(id, desc, tags)| PlaybookSpec {
-            id: (*id).to_owned(),
-            description: (*desc).to_owned(),
-            tags: tags.iter().map(|t| (*t).to_owned()).collect(),
-            globs: Vec::new(),
-            no_egress_reason: None,
-            provenance: CatalogProvenance::Verified,
+        .map(|(id, desc, tags)| {
+            PlaybookSpec::new_verified(
+                (*id).to_owned(),
+                (*desc).to_owned(),
+                tags.iter().map(|t| (*t).to_owned()).collect(),
+                Vec::new(),
+                None,
+            )
         })
         .collect()
 }
@@ -380,14 +380,13 @@ fn load_playbooks_from_manifest(path: &Path) -> Result<Vec<PlaybookSpec>, String
                     .unwrap_or("manifest marked no_egress_reason")
                     .to_owned()
             });
-        out.push(PlaybookSpec {
-            id: id.to_owned(),
+        out.push(PlaybookSpec::new_verified(
+            id.to_owned(),
             description,
             tags,
             globs,
             no_egress_reason,
-            provenance: CatalogProvenance::Verified,
-        });
+        ));
     }
     if out.is_empty() {
         return Err(format!(
@@ -436,14 +435,13 @@ fn load_playbooks_from_dir_checked(dir: &Path) -> Result<LoadedPlaybooks, String
             .filter(|t| t.len() >= 2)
             .map(str::to_ascii_lowercase)
             .collect();
-        out.push(PlaybookSpec {
-            id: stem.to_owned(),
+        out.push(PlaybookSpec::new_verified(
+            stem.to_owned(),
             description,
             tags,
-            globs: Vec::new(),
-            no_egress_reason: None,
-            provenance: CatalogProvenance::Verified,
-        });
+            Vec::new(),
+            None,
+        ));
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     stamp_playbooks_no_egress(&mut out, offline_reason.as_deref());
