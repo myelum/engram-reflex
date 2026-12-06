@@ -8,6 +8,7 @@
 
 pub mod client;
 pub mod config;
+pub mod envelope;
 pub mod media;
 pub mod rerank;
 pub mod secret;
@@ -17,6 +18,9 @@ pub mod workflows;
 
 pub use client::{Client, GEMINI_URL, OPENROUTER_URL};
 pub use config::{Config, DEFAULT_CONFIG_PATH, DEFAULT_SECRETS_FILE, Provider};
+pub use envelope::{
+    ENGRAM_ENVELOPE_VERSION, is_protected_memory, is_protected_tag, validate_engram_envelope,
+};
 pub use media::{ContentBlock, MAX_MEDIA_BYTES, MAX_PDF_BYTES, build_media_block};
 pub use rerank::{
     MAX_MEMORY_SNIPPET_CHARS, MemoryScore, RerankDryRunStats, RerankResult, RerankStats,

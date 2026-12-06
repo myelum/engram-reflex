@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::client::Client;
 use crate::config::Provider;
+use crate::envelope::{is_protected_memory, replace_hot_items, validate_engram_envelope};
 use crate::types::{DecisionRequest, DecisionResponse, Question};
 use crate::workflows::{WorkflowOptions, truncate_chars_owned};
 
@@ -92,7 +93,8 @@ impl RerankResult {
     }
 }
 
-/// Filter non-pinned Engram hot memories in ONE batched call; fail open on errors.
+/// Filter non-protected Engram hot memories in ONE batched call; fail closed on invalid envelopes
+/// and fail open on upstream API errors.
 pub fn rerank_engram(
     client: &Client,
     boot_json: &Value,
@@ -104,19 +106,25 @@ pub fn rerank_engram(
     if task.trim().is_empty() {
         return Err("task must be a non-empty string".to_owned());
     }
-    let hot_items = extract_hot_items(boot_json)?;
-    let mut pinned = Vec::new();
+    let hot_items = validate_engram_envelope(boot_json)?;
+    let mut protected = Vec::new();
     let mut candidates = Vec::new();
     for item in hot_items {
-        let is_pinned = item.get("pinned").and_then(Value::as_bool).unwrap_or(false);
-        if is_pinned {
-            pinned.push(item);
+        if is_protected_memory(&item) {
+            protected.push(item);
         } else {
             candidates.push(item);
         }
     }
+    if !opts.dry_run && protected.len() > top_k {
+        eprintln!(
+            "engram-reflex: warning: {} protected memories (pinned/invariant/security/data-safety) exceed top_k budget ({}); retaining all protected memories",
+            protected.len(),
+            top_k
+        );
+    }
     if candidates.is_empty() {
-        return Ok(empty_rerank_result(boot_json, pinned.len()));
+        return Ok(empty_rerank_result(boot_json, protected.len()));
     }
 
     let req = build_rerank_request(task, &candidates, opts);
@@ -128,8 +136,8 @@ pub fn rerank_engram(
             provider,
             model,
             stats: RerankDryRunStats {
-                total_hot: pinned.len() + candidates.len(),
-                pinned: pinned.len(),
+                total_hot: protected.len() + candidates.len(),
+                pinned: protected.len(),
                 candidates: candidates.len(),
                 question_count: req.questions.len(),
                 state_bytes: req.text.len(),
@@ -142,7 +150,7 @@ pub fn rerank_engram(
     if !resp.ok {
         return Ok(build_rerank_fallback(
             boot_json,
-            pinned.len(),
+            protected.len(),
             candidates.len(),
             &resp,
             resp.error
@@ -150,39 +158,7 @@ pub fn rerank_engram(
                 .unwrap_or_else(|| "rerank decision failed".to_owned()),
         ));
     }
-    select_and_pack_rerank(boot_json, &pinned, &candidates, &resp, top_k, min_score)
-}
-
-fn extract_hot_items(packet: &Value) -> Result<Vec<Value>, String> {
-    let Some(obj) = packet.as_object() else {
-        return Err("boot_json must be a JSON object".to_owned());
-    };
-    let container = obj.get("data").and_then(Value::as_object).unwrap_or(obj);
-    let Some(hot) = container.get("hot").and_then(Value::as_array) else {
-        return Err(
-            "boot_json must contain a 'hot' list (at top level or under 'data')".to_owned(),
-        );
-    };
-    Ok(hot
-        .iter()
-        .filter(|item| item.is_object())
-        .cloned()
-        .collect())
-}
-
-fn replace_hot_items(packet: &mut Value, new_hot: Vec<Value>) -> Result<(), String> {
-    let Some(obj) = packet.as_object_mut() else {
-        return Err("boot_json must be a JSON object".to_owned());
-    };
-    let container = if obj.get("data").is_some_and(Value::is_object) {
-        obj.get_mut("data")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| "boot_json 'data' field must be an object".to_owned())?
-    } else {
-        obj
-    };
-    container.insert("hot".to_owned(), Value::Array(new_hot));
-    Ok(())
+    select_and_pack_rerank(boot_json, &protected, &candidates, &resp, top_k, min_score)
 }
 
 fn format_memory_line(idx: usize, item: &Value) -> String {

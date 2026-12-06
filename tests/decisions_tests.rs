@@ -519,14 +519,15 @@ fn rerank_engram_preserves_pinned_ranks_in_single_batch_and_filters() {
             .keys()
             .map(String::as_str)
             .collect();
-        assert_eq!(q_keys, vec!["m_0", "m_1", "m_2", "m_3"]);
+        // INV-pinned (pinned=true) and INV-wal (kind="invariant") are both protected;
+        // only DEC-web-1, DEC-web-2, and F-lease are sent as candidates.
+        assert_eq!(q_keys, vec!["m_0", "m_1", "m_2"]);
         MockReply::ok_json(json!({
             "model": "test-free",
             "answers": {
-                "m_0": { "type": "score", "score": 2.9, "probabilities": { "3": 0.9, "2": 0.1 }, "confidence": 0.9 },
-                "m_1": { "type": "score", "score": 0.1, "probabilities": { "0": 0.9, "1": 0.1 }, "confidence": 0.9 },
-                "m_2": { "type": "score", "score": 0.2, "probabilities": { "0": 0.8, "1": 0.2 }, "confidence": 0.8 },
-                "m_3": { "type": "score", "score": 2.4, "probabilities": { "2": 0.6, "3": 0.4 }, "confidence": 0.6 }
+                "m_0": { "type": "score", "score": 0.1, "probabilities": { "0": 0.9, "1": 0.1 }, "confidence": 0.9 },
+                "m_1": { "type": "score", "score": 0.2, "probabilities": { "0": 0.8, "1": 0.2 }, "confidence": 0.8 },
+                "m_2": { "type": "score", "score": 2.4, "probabilities": { "2": 0.6, "3": 0.4 }, "confidence": 0.6 }
             },
             "usage": { "input_tokens": 200, "cost": 0 }
         }))
@@ -557,7 +558,7 @@ fn rerank_engram_preserves_pinned_ranks_in_single_batch_and_filters() {
     };
     assert!(ok);
     assert!(!stats.fallback_used);
-    assert_eq!(stats.pinned, 1);
+    assert_eq!(stats.pinned, 2);
     assert_eq!(stats.kept, 3);
     assert_eq!(stats.dropped, 2);
     assert!(stats.est_tokens_saved > 0);
@@ -647,7 +648,8 @@ fn rerank_engram_dry_run_makes_zero_http_calls() {
     };
     assert!(ok);
     assert!(dry_run);
-    assert_eq!(stats.question_count, 4);
+    assert_eq!(stats.pinned, 2);
+    assert_eq!(stats.question_count, 3);
 }
 
 #[test]
@@ -747,7 +749,7 @@ fn decide_binary_dry_run_and_bad_config_refusal() {
     let parsed: Value = serde_json::from_slice(&output.stdout).expect("parse stdout");
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["dry_run"], true);
-    assert_eq!(parsed["stats"]["question_count"], 4);
+    assert_eq!(parsed["stats"]["question_count"], 3);
 
     let bad_cfg = tmp.path().join("bad.json");
     std::fs::write(&bad_cfg, r#"{"secrets_file":"/tmp/anthropic.env"}"#).expect("write");
@@ -765,7 +767,12 @@ fn decide_binary_dry_run_and_bad_config_refusal() {
         .output()
         .expect("run decide bad config");
     assert!(!bad_out.status.success());
-    let bad_json: Value = serde_json::from_slice(&bad_out.stdout).expect("parse err json");
+    assert!(
+        bad_out.stdout.is_empty(),
+        "fail-closed error must emit zero stdout"
+    );
+    let bad_json: Value =
+        serde_json::from_slice(&bad_out.stderr).expect("parse err json on stderr");
     assert_eq!(bad_json["ok"], false);
     assert!(
         bad_json["error"]
@@ -883,4 +890,288 @@ fn review_risk_truncates_oversized_diffs_and_media_rejects_invalid_files() {
     let unknown_ext = tmp.path().join("blob.bin");
     std::fs::write(&unknown_ext, b"abc").expect("write");
     assert!(engram_reflex::build_media_block(&unknown_ext).is_err());
+}
+
+fn heavy_noise_boot_packet() -> Value {
+    let mut hot = Vec::with_capacity(106);
+    for idx in 0..100 {
+        hot.push(json!({
+            "id": format!("DEC-noise-{idx:03}"),
+            "kind": "decision",
+            "heat": 500 - idx,
+            "title": format!("Noise item {idx}"),
+            "text": format!("Unrelated theme spacing tweak #{idx}\n[tags: ui, themes]")
+        }));
+    }
+    hot.extend([
+        json!({
+            "id": "DEC-sec-arr",
+            "kind": "decision",
+            "heat": 10,
+            "tags": ["  Security  ", "ops"],
+            "text": "Opaque unrelated constraint A"
+        }),
+        json!({
+            "id": "DEC-ds-arr",
+            "kind": "decision",
+            "heat": 9,
+            "tags": ["data-safety"],
+            "text": "Opaque unrelated constraint B"
+        }),
+        json!({
+            "id": "DEC-inv-arr",
+            "kind": "decision",
+            "heat": 8,
+            "tags": ["INVARIANT"],
+            "text": "Opaque unrelated constraint C"
+        }),
+        json!({
+            "id": "DEC-sec-footer",
+            "kind": "decision",
+            "heat": 7,
+            "text": "Opaque unrelated constraint D\n[tags: navo, security, windows]"
+        }),
+        json!({
+            "id": "DEC-ds-footer",
+            "kind": "decision",
+            "heat": 6,
+            "text": "Opaque unrelated constraint E\n[tags: ntfs, DATA-SAFETY]"
+        }),
+        json!({
+            "id": "INV-unpinned",
+            "kind": "invariant",
+            "heat": 5,
+            "text": "Opaque unrelated constraint F without tags"
+        }),
+    ]);
+
+    json!({
+        "v": 1,
+        "ok": true,
+        "data": {
+            "snapshot": "heavy-noise",
+            "hot": hot
+        }
+    })
+}
+
+#[test]
+fn rerank_engram_protects_safety_tags_and_invariants_under_heavy_noise() {
+    let boot = heavy_noise_boot_packet();
+
+    let server = MockServer::start(1, |req| {
+        let payload: Value = serde_json::from_str(&req.body).expect("json");
+        let q_map = payload["questions"].as_object().expect("questions");
+        let mut answers = serde_json::Map::new();
+        for key in q_map.keys() {
+            answers.insert(
+                key.clone(),
+                json!({
+                    "type": "score",
+                    "score": 0.0,
+                    "probabilities": { "0": 1.0 },
+                    "confidence": 1.0
+                }),
+            );
+        }
+        MockReply::ok_json(json!({
+            "model": "test-free",
+            "answers": Value::Object(answers),
+            "usage": { "input_tokens": 500, "cost": 0 }
+        }))
+    });
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
+        .with_api_key(
+            Provider::OpenRouter,
+            SecretString::new("or-test-key-123456"),
+        );
+
+    // Aggressive pruning: top_k = 2 (far below 30% and below protected count 6), min_score = 2.0
+    let res = rerank_engram(
+        &client,
+        &boot,
+        "Adjust button padding in navbar",
+        2,
+        2.0,
+        &WorkflowOptions::default(),
+    )
+    .expect("rerank");
+
+    let RerankResult::Filtered { ok, packet, stats } = res else {
+        panic!("expected filtered result");
+    };
+    assert!(ok);
+    assert!(!stats.fallback_used);
+    assert_eq!(stats.total_hot, 106);
+    assert_eq!(stats.pinned, 6);
+    assert_eq!(stats.candidates, 100);
+    assert_eq!(stats.kept, 6);
+    assert_eq!(stats.dropped, 100);
+
+    let kept_ids: Vec<&str> = packet["data"]["hot"]
+        .as_array()
+        .expect("hot")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(
+        kept_ids,
+        vec![
+            "DEC-sec-arr",
+            "DEC-ds-arr",
+            "DEC-inv-arr",
+            "DEC-sec-footer",
+            "DEC-ds-footer",
+            "INV-unpinned",
+        ]
+    );
+}
+
+#[test]
+fn rerank_engram_fails_closed_on_invalid_envelopes() {
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(
+            "http://127.0.0.1:1/unreachable",
+            "http://127.0.0.1:1/unreachable",
+        );
+
+    let bad_envelopes = [
+        ("v=2", json!({ "v": 2, "ok": true, "data": { "hot": [] } })),
+        (
+            "v=99",
+            json!({ "v": 99, "ok": true, "data": { "hot": [] } }),
+        ),
+        (
+            "v=str",
+            json!({ "v": "1", "ok": true, "data": { "hot": [] } }),
+        ),
+        ("missing v", json!({ "ok": true, "data": { "hot": [] } })),
+        (
+            "ok=false",
+            json!({ "v": 1, "ok": false, "data": { "hot": [] } }),
+        ),
+        ("missing ok", json!({ "v": 1, "data": { "hot": [] } })),
+        ("missing data", json!({ "v": 1, "ok": true, "hot": [] })),
+        (
+            "non-object hot item",
+            json!({ "v": 1, "ok": true, "data": { "hot": ["not-an-object"] } }),
+        ),
+        (
+            "mixed non-object hot item",
+            json!({ "v": 1, "ok": true, "data": { "hot": [{ "id": "DEC-1", "text": "ok" }, 42] } }),
+        ),
+    ];
+
+    for (label, envelope) in bad_envelopes {
+        let res = rerank_engram(
+            &client,
+            &envelope,
+            "Fix bug",
+            5,
+            1.0,
+            &WorkflowOptions {
+                dry_run: true,
+                ..WorkflowOptions::default()
+            },
+        );
+        assert!(res.is_err(), "expected Err for invalid envelope: {label}");
+    }
+}
+
+#[test]
+fn decide_binary_rerank_fails_closed_with_zero_stdout_on_invalid_envelopes() {
+    use std::process::{Command, Stdio};
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_decide"));
+    let cases = [
+        r#"{"v":2,"ok":true,"data":{"hot":[]}}"#,
+        r#"{"v":99,"ok":true,"data":{"hot":[]}}"#,
+        r#"{"ok":true,"data":{"hot":[]}}"#,
+        r#"{"v":1,"ok":false,"data":{"hot":[]}}"#,
+        r#"{"v":1,"ok":true,"data":{"hot":[123]}}"#,
+    ];
+
+    for payload in cases {
+        let mut child = Command::new(&bin)
+            .args([
+                "--compact",
+                "rerank-engram",
+                "--boot-json",
+                "-",
+                "--task",
+                "Fix bug",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn decide");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(payload.as_bytes())
+            .expect("write stdin");
+        let out = child.wait_with_output().expect("wait decide");
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for payload {payload}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "expected zero stdout for payload {payload}, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            !out.stderr.is_empty(),
+            "expected diagnostic on stderr for payload {payload}"
+        );
+    }
+}
+
+#[test]
+fn decide_binary_emits_stderr_warning_when_protected_exceed_top_k() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_decide"));
+    let tmp = TempDir::new().expect("tempdir");
+    let boot_path = tmp.path().join("protected-heavy.json");
+    let boot = json!({
+        "v": 1,
+        "ok": true,
+        "data": {
+            "hot": [
+                { "id": "INV-1", "kind": "invariant", "text": "inv 1" },
+                { "id": "DEC-sec", "kind": "decision", "text": "sec\n[tags: security]" },
+                { "id": "DEC-ds", "kind": "decision", "tags": ["data-safety"], "text": "ds" }
+            ]
+        }
+    });
+    std::fs::write(&boot_path, boot.to_string()).expect("write boot");
+
+    let output = std::process::Command::new(&bin)
+        .args([
+            "--compact",
+            "rerank-engram",
+            "--boot-json",
+            boot_path.to_str().expect("utf8"),
+            "--task",
+            "Fix bug",
+            "--top-k",
+            "1",
+        ])
+        .output()
+        .expect("run decide");
+
+    assert!(output.status.success());
+    let parsed: Value = serde_json::from_slice(&output.stdout).expect("parse stdout");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["stats"]["kept"], 3);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("protected memories") && stderr.contains("top_k"),
+        "expected stderr budget warning, got: {stderr:?}"
+    );
 }

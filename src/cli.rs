@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use engram_reflex::{
     Client, Config, DecisionRequest, Provider, Question, WorkflowOptions, check_ui, rerank_engram,
@@ -191,32 +191,24 @@ pub enum Commands {
 }
 
 /// Run the parsed CLI against an optional pre-constructed `Client`.
-pub fn execute_cli(cli: &Cli, injected_client: Option<&Client>) -> (Value, i32) {
+///
+/// Returns `Ok((payload, exit_code))` when a command produces a structured stdout payload, or
+/// `Err(message)` when execution fails closed (callers must emit zero stdout and write the error
+/// diagnostic to stderr).
+pub fn execute_cli(cli: &Cli, injected_client: Option<&Client>) -> Result<(Value, i32), String> {
     let owned_client;
     let client = match injected_client {
         Some(c) => c,
         None => {
-            let cfg = match Config::load(cli.config.as_deref()) {
-                Ok(c) => c,
-                Err(err) => return (json!({ "ok": false, "error": err }), 1),
-            };
-            match Client::new(cfg) {
-                Ok(c) => {
-                    owned_client = c;
-                    &owned_client
-                }
-                Err(err) => return (json!({ "ok": false, "error": err }), 1),
-            }
+            let cfg = Config::load(cli.config.as_deref())?;
+            owned_client = Client::new(cfg)?;
+            &owned_client
         }
     };
 
-    match dispatch(&cli.command, client) {
-        Ok(value) => {
-            let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
-            (value, if ok { 0 } else { 1 })
-        }
-        Err(err) => (json!({ "ok": false, "error": err }), 1),
-    }
+    let value = dispatch(&cli.command, client)?;
+    let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
+    Ok((value, if ok { 0 } else { 1 }))
 }
 
 fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
