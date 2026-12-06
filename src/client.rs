@@ -27,6 +27,8 @@ pub struct Client {
     openrouter_url: String,
     gemini_url: String,
     api_key_overrides: HashMap<Provider, SecretString>,
+    offline: bool,
+    offline_reason: Option<String>,
 }
 
 struct ProviderCall<'a> {
@@ -40,6 +42,18 @@ impl Client {
     /// Create a validated client from configuration.
     pub fn new(config: Config) -> Result<Self, String> {
         config.validate()?;
+        let openrouter_url = config
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(OPENROUTER_URL)
+            .to_owned();
+        let offline = config.offline;
+        let offline_reason = if offline {
+            Some("offline mode enabled (zero-egress)".to_owned())
+        } else {
+            None
+        };
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .build()
@@ -47,9 +61,11 @@ impl Client {
         Ok(Self {
             config,
             agent,
-            openrouter_url: OPENROUTER_URL.to_owned(),
+            openrouter_url,
             gemini_url: GEMINI_URL.to_owned(),
             api_key_overrides: HashMap::new(),
+            offline,
+            offline_reason,
         })
     }
 
@@ -73,6 +89,44 @@ impl Client {
     pub fn with_api_key(mut self, provider: Provider, key: SecretString) -> Self {
         self.api_key_overrides.insert(provider, key);
         self
+    }
+
+    /// Enable or disable zero-egress offline mode on this client.
+    pub fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        if offline && self.offline_reason.is_none() {
+            self.offline_reason = Some("offline mode enabled (zero-egress)".to_owned());
+        } else if !offline {
+            self.offline_reason = None;
+        }
+        self
+    }
+
+    /// Enable zero-egress offline mode with a specific human-readable reason.
+    pub fn with_offline_reason(mut self, reason: impl Into<String>) -> Self {
+        self.offline = true;
+        self.offline_reason = Some(reason.into());
+        self
+    }
+
+    /// Return `true` when zero-egress offline mode is enabled on this client.
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Return the human-readable reason offline mode was enabled, if active.
+    pub fn offline_reason(&self) -> Option<&str> {
+        self.offline_reason.as_deref()
+    }
+
+    /// Return the configured OpenRouter / OpenAI-compatible Decisions endpoint URL.
+    pub fn openrouter_url(&self) -> &str {
+        &self.openrouter_url
+    }
+
+    /// Return the configured Gemini Decisions endpoint URL.
+    pub fn gemini_url(&self) -> &str {
+        &self.gemini_url
     }
 
     /// Borrow the validated runtime configuration.
@@ -101,6 +155,13 @@ impl Client {
     pub fn decide(&self, req: &DecisionRequest) -> DecisionResponse {
         let started = Instant::now();
         let (provider, model) = self.resolve_route(req);
+        if self.offline {
+            let reason = self
+                .offline_reason
+                .clone()
+                .unwrap_or_else(|| "offline mode enabled (zero-egress)".to_owned());
+            return offline_response(provider, model, elapsed_millis(started), reason);
+        }
         let mut loaded_secrets: Vec<SecretString> = Vec::new();
 
         match self.execute(req, provider, &model, &mut loaded_secrets, started) {
@@ -260,5 +321,25 @@ fn error_response(
         input_tokens: None,
         answers: BTreeMap::new(),
         error: Some(error),
+        offline: false,
+    }
+}
+
+fn offline_response(
+    provider: Provider,
+    model: String,
+    latency_ms: u64,
+    error: String,
+) -> DecisionResponse {
+    DecisionResponse {
+        ok: false,
+        provider,
+        model,
+        latency_ms,
+        cost_usd: None,
+        input_tokens: None,
+        answers: BTreeMap::new(),
+        error: Some(error),
+        offline: true,
     }
 }
