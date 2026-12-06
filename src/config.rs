@@ -7,6 +7,10 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::egress::{DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, validate_base_url_with_policy};
+pub use crate::egress::{
+    SentinelCheck, check_no_egress_sentinel, find_no_egress_sentinel, validate_base_url,
+};
 use crate::secret::{expand_tilde, expand_tilde_with_env, is_forbidden_secrets_path};
 
 /// Default configuration file location.
@@ -85,6 +89,8 @@ pub struct Config {
     pub secrets_file: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub allow_custom_base_url: bool,
     pub offline: bool,
 }
 
@@ -100,6 +106,7 @@ impl Default for Config {
             timeout_ms: 5000,
             secrets_file: DEFAULT_SECRETS_FILE.to_owned(),
             base_url: None,
+            allow_custom_base_url: false,
             offline: false,
         }
     }
@@ -118,7 +125,7 @@ impl Config {
             return Err("timeout_ms must be a positive integer".to_owned());
         }
         if let Some(url) = &self.base_url {
-            validate_base_url(url)?;
+            validate_base_url_with_policy(url, self.allow_custom_base_url)?;
         }
         let secrets_path = expand_tilde(&self.secrets_file);
         if is_forbidden_secrets_path(&secrets_path) {
@@ -166,6 +173,11 @@ impl Config {
                 cfg.base_url = Some(trimmed.to_owned());
             }
         }
+        if let Some(raw_allow) = env_lookup(DECIDE_ALLOW_CUSTOM_BASE_URL_ENV)
+            && is_truthy_flag(&raw_allow)
+        {
+            cfg.allow_custom_base_url = true;
+        }
         if offline_env_reason_with_env(&env_lookup).is_some() {
             cfg.offline = true;
         }
@@ -173,20 +185,6 @@ impl Config {
         cfg.validate()?;
         Ok(cfg)
     }
-}
-
-/// Validate a custom Decisions API gateway URL (`http://` or `https://` with non-empty host).
-pub fn validate_base_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or_else(|| format!("base_url must start with http:// or https://, got {trimmed:?}"))?;
-    let host_part = rest.split('/').next().unwrap_or("");
-    if host_part.is_empty() || trimmed.chars().any(char::is_whitespace) {
-        return Err(format!("invalid base_url: {trimmed:?}"));
-    }
-    Ok(trimmed.to_owned())
 }
 
 /// Return `true` when an environment flag value represents an enabled boolean (`1`, `true`, `yes`, `on`).
@@ -215,35 +213,6 @@ where
 /// Return `true` if `DECIDE_OFFLINE` or `ENGRAM_RERANK_OFFLINE` is enabled in the environment.
 pub fn is_offline_env() -> bool {
     offline_env_reason_with_env(|name| std::env::var(name).ok()).is_some()
-}
-
-/// Search `start_dir` and its ancestor directories (stopping at the enclosing `.git` root)
-/// for a `.engram/no-egress` sentinel file/entry.
-pub fn find_no_egress_sentinel(start_dir: &Path) -> Option<PathBuf> {
-    let abs = if start_dir.is_absolute() {
-        start_dir.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(start_dir)
-    } else {
-        start_dir.to_path_buf()
-    };
-    let resolved = fs::canonicalize(&abs).unwrap_or(abs);
-    let search_root = if resolved.is_file() {
-        resolved.parent().unwrap_or(resolved.as_path())
-    } else {
-        resolved.as_path()
-    };
-
-    for dir in search_root.ancestors() {
-        let sentinel = dir.join(".engram").join("no-egress");
-        if fs::symlink_metadata(&sentinel).is_ok() {
-            return Some(sentinel);
-        }
-        if fs::symlink_metadata(dir.join(".git")).is_ok() {
-            break;
-        }
-    }
-    None
 }
 
 fn resolve_config_path_with_env<F>(explicit: Option<&Path>, env_lookup: F) -> PathBuf

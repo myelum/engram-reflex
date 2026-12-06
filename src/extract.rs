@@ -1,27 +1,30 @@
 //! Strict ZDR structured extraction (`decide extract --schema failure.v1|pr.v1`).
 //!
 //! Pipeline order (D916, D917, D919):
-//! 1. If input is an `engram-lens ci-slice` (`ir.v1`) JSON envelope with
-//!    `stage0_resolved: true` (for `failure.v1`), validate and short-circuit in `<2ms`
-//!    with zero network calls.
-//! 2. Check zero-egress policy (`--offline`, `DECIDE_OFFLINE=1`, `.engram/no-egress`)
+//! 1. Enforce `MAX_EXTRACT_RAW_BYTES` before cloning or JSON parsing (P2-9).
+//! 2. Only when `opts.from_ci_slice` is explicitly enabled (trusted Stage-0 provenance, P1-4),
+//!    validate the complete `ir.v1` envelope (`schema`, `outcome`, `stats.truncated`, all 4
+//!    `failure` keys) and short-circuit untruncated resolved envelopes in `<2ms` (`0` sockets).
+//! 3. Check zero-egress policy (`--offline`, `DECIDE_OFFLINE=1`, `.engram/no-egress`)
 //!    *before* reading API keys, DNS, or opening sockets; run deterministic 0-MB Rust parser.
-//! 3. Online: POST capability-aware strict ZDR JSON-Schema request to OpenRouter
-//!    `/api/v1/chat/completions` (`openai/gpt-6-luna` -> `anthropic/claude-haiku-5.5`),
-//!    validating output strictly against compiled Rust structs before returning (fail closed
-//!    on malformed/wrong-type model output; deterministic Rust fallback on transport/429/timeout).
+//! 4. Online: POST capability-aware strict ZDR JSON-Schema request to OpenRouter
+//!    `/api/v1/chat/completions` (`openai/gpt-6-luna` -> `anthropic/claude-haiku-5.5`) under
+//!    ONE shared wall-clock deadline (`1500ms` default, P2-10), failing closed on malformed or
+//!    wrong-type model output (P1-5) and falling back to deterministic Rust on upstream outage.
 
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::client::Client;
+use crate::client::{Client, is_retryable_status};
 use crate::extract_offline::{extract_failure_v1_offline, extract_pr_v1_offline};
 pub use crate::extract_schema::{
     ExtractSchema, ExtractedData, FailureV1, PrV1, json_schema_for, parse_strict_data,
 };
-use crate::extract_schema::{inspect_ci_slice_envelope, system_prompt_for};
+use crate::extract_schema::{
+    TrustedStage0Outcome, parse_trusted_ci_slice_envelope, system_prompt_for,
+};
 use crate::param_profiles::{
     DECIDE_EXTRACT_MODEL_ENV, DEFAULT_EXTRACT_FALLBACK_MODEL, DEFAULT_EXTRACT_MODEL,
     build_zdr_chat_payload, resolve_env_model_with,
@@ -29,8 +32,11 @@ use crate::param_profiles::{
 use crate::wire::extract_error_message;
 use crate::workflows::truncate_chars_owned;
 
-/// Default online timeout cap for `decide extract` (D917).
+/// Default online wall-clock timeout cap across all attempts for `decide extract` (D917).
 pub const DEFAULT_EXTRACT_TIMEOUT_MS: u64 = 1500;
+
+/// Maximum raw input bytes accepted before cloning or parsing (2 MiB, P2-9).
+pub const MAX_EXTRACT_RAW_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum input characters forwarded to OpenRouter extraction.
 pub const MAX_EXTRACT_INPUT_CHARS: usize = 32_000;
@@ -51,6 +57,8 @@ pub struct ExtractOptions {
     pub fallback_model: Option<String>,
     pub timeout_ms: Option<u64>,
     pub offline: bool,
+    /// Explicitly opt into trusted `engram-lens ci-slice` (`ir.v1`) Stage-0 envelope mode.
+    pub from_ci_slice: bool,
 }
 
 /// Typed result envelope emitted by `decide extract`.
@@ -103,7 +111,7 @@ fn finish_result(data: ExtractedData, meta: ResultMeta) -> ExtractResult {
     }
 }
 
-/// Extract structured `failure.v1` or `pr.v1` JSON from raw logs, diffs, or `ci-slice` IR.
+/// Extract structured `failure.v1` or `pr.v1` JSON from raw logs, diffs, or trusted `ci-slice` IR.
 pub fn extract(
     client: &Client,
     schema: ExtractSchema,
@@ -111,46 +119,49 @@ pub fn extract(
     opts: &ExtractOptions,
 ) -> Result<ExtractResult, String> {
     let started = Instant::now();
+    if raw_input.len() > MAX_EXTRACT_RAW_BYTES {
+        return Err(format!(
+            "extract input exceeds maximum size of {MAX_EXTRACT_RAW_BYTES} bytes"
+        ));
+    }
     if raw_input.trim().is_empty() {
         return Err("extract input cannot be empty".to_owned());
     }
     let raw_bytes = raw_input.len();
     let is_offline = client.is_offline() || opts.offline;
 
-    let mut effective_text = raw_input.to_owned();
-    if let Some(env) = inspect_ci_slice_envelope(raw_input)? {
-        if schema == ExtractSchema::FailureV1 && env.stage0_resolved {
-            let failure_val = env.failure_value.ok_or_else(|| {
-                "stage0_resolved ci-slice envelope missing 'failure' object".to_owned()
-            })?;
-            let parsed: FailureV1 = serde_json::from_value(failure_val)
-                .map_err(|err| format!("stage0_resolved failure.v1 schema error: {err}"))?;
-            parsed.validate()?;
-            return Ok(finish_result(
-                ExtractedData::Failure(parsed),
-                ResultMeta {
-                    schema,
-                    backend: ExtractBackend::Stage0Passthrough,
-                    model: None,
-                    stage0_resolved: true,
-                    fallback_used: false,
-                    offline: is_offline,
-                    started,
-                    raw_bytes,
-                    error: None,
-                },
-            ));
+    let mut owned_window: Option<String> = None;
+    if opts.from_ci_slice {
+        if schema != ExtractSchema::FailureV1 {
+            return Err("--from-ci-slice is only supported with --schema failure.v1".to_owned());
         }
-        if let Some(window) = env.window
-            && !window.trim().is_empty()
-        {
-            effective_text = window;
+        match parse_trusted_ci_slice_envelope(raw_input)? {
+            TrustedStage0Outcome::Resolved(parsed) => {
+                return Ok(finish_result(
+                    ExtractedData::Failure(parsed),
+                    ResultMeta {
+                        schema,
+                        backend: ExtractBackend::Stage0Passthrough,
+                        model: None,
+                        stage0_resolved: true,
+                        fallback_used: false,
+                        offline: is_offline,
+                        started,
+                        raw_bytes,
+                        error: None,
+                    },
+                ));
+            }
+            TrustedStage0Outcome::UnresolvedWindow(window) => {
+                owned_window = Some(window);
+            }
         }
     }
+    let effective_text = owned_window.as_deref().unwrap_or(raw_input);
 
     // Zero-egress check strictly BEFORE resolving API keys, DNS, or opening sockets.
     if is_offline {
-        let data = run_offline_extractor(schema, &effective_text)?;
+        let data = run_offline_extractor(schema, effective_text)?;
         return Ok(finish_result(
             data,
             ResultMeta {
@@ -167,7 +178,7 @@ pub fn extract(
         ));
     }
 
-    execute_online_extract(client, schema, &effective_text, opts, started, raw_bytes)
+    execute_online_extract(client, schema, effective_text, opts, started, raw_bytes)
 }
 
 fn execute_online_extract(
@@ -182,7 +193,8 @@ fn execute_online_extract(
     if timeout_ms == 0 {
         return Err("timeout_ms must be positive".to_owned());
     }
-    let timeout = Duration::from_millis(timeout_ms);
+    let deadline = started + Duration::from_millis(timeout_ms);
+
     let primary_model = resolve_env_model_with(
         opts.model.as_deref(),
         DECIDE_EXTRACT_MODEL_ENV,
@@ -202,7 +214,7 @@ fn execute_online_extract(
     };
 
     let (bounded, _) = truncate_chars_owned(effective_text, MAX_EXTRACT_INPUT_CHARS);
-    match call_openrouter_extract(client, schema, &bounded, &primary_model, timeout) {
+    match call_openrouter_extract(client, schema, &bounded, &primary_model, deadline) {
         Ok((data, resolved_model)) => Ok(finish_result(
             data,
             ResultMeta {
@@ -220,8 +232,12 @@ fn execute_online_extract(
         Err(CallFailure::SchemaInvalid(err)) => Err(err),
         Err(CallFailure::Upstream { retryable, message }) => {
             let mut combined_err = message;
-            if retryable && let Some(fb_model) = fallback_model {
-                match call_openrouter_extract(client, schema, &bounded, &fb_model, timeout) {
+            let has_budget = !deadline.saturating_duration_since(Instant::now()).is_zero();
+            if retryable
+                && has_budget
+                && let Some(fb_model) = fallback_model
+            {
+                match call_openrouter_extract(client, schema, &bounded, &fb_model, deadline) {
                     Ok((data, resolved_model)) => {
                         return Ok(finish_result(
                             data,
@@ -265,16 +281,8 @@ fn execute_online_extract(
 
 fn run_offline_extractor(schema: ExtractSchema, text: &str) -> Result<ExtractedData, String> {
     match schema {
-        ExtractSchema::FailureV1 => {
-            let data = extract_failure_v1_offline(text);
-            data.validate()?;
-            Ok(ExtractedData::Failure(data))
-        }
-        ExtractSchema::PrV1 => {
-            let data = extract_pr_v1_offline(text);
-            data.validate()?;
-            Ok(ExtractedData::Pr(data))
-        }
+        ExtractSchema::FailureV1 => Ok(ExtractedData::Failure(extract_failure_v1_offline(text)?)),
+        ExtractSchema::PrV1 => Ok(ExtractedData::Pr(extract_pr_v1_offline(text)?)),
     }
 }
 
@@ -283,7 +291,7 @@ fn call_openrouter_extract(
     schema: ExtractSchema,
     text: &str,
     model: &str,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<(ExtractedData, String), CallFailure> {
     let payload = build_zdr_chat_payload(
         model,
@@ -297,23 +305,18 @@ fn call_openrouter_extract(
         message: format!("failed to serialize extract request: {err}"),
     })?;
 
-    let (status, raw_bytes) =
-        client
-            .post_openrouter_chat(&body, timeout)
-            .map_err(|err| CallFailure::Upstream {
-                retryable: is_retryable_transport_error(&err),
-                message: err,
-            })?;
+    let http_resp = client
+        .post_openrouter_chat(&body, deadline)
+        .map_err(|(retryable, message)| CallFailure::Upstream { retryable, message })?;
 
-    if !(200..300).contains(&status) {
-        let retryable = status == 429 || (500..600).contains(&status);
+    if !(200..300).contains(&http_resp.status) {
         return Err(CallFailure::Upstream {
-            retryable,
-            message: extract_error_message(status, &raw_bytes),
+            retryable: is_retryable_status(Some(http_resp.status)),
+            message: extract_error_message(http_resp.status, &http_resp.body),
         });
     }
 
-    parse_chat_completion_strict(schema, model, &raw_bytes).map_err(CallFailure::SchemaInvalid)
+    parse_chat_completion_strict(schema, model, &http_resp.body).map_err(CallFailure::SchemaInvalid)
 }
 
 fn parse_chat_completion_strict(
@@ -342,11 +345,6 @@ fn parse_chat_completion_strict(
 
     let data = parse_strict_data(schema, content)?;
     Ok((data, resolved_model))
-}
-
-fn is_retryable_transport_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("timed out") || lower.contains("network error")
 }
 
 fn elapsed_millis(started: Instant) -> u64 {

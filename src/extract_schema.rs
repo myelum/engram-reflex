@@ -1,10 +1,11 @@
-//! Strict schema types, JSON Schema definitions, `ci-slice` envelope inspection, and
-//! fail-closed validation for `decide extract` (`failure.v1` and `pr.v1`).
+//! Strict schema types, JSON Schema definitions, trusted `ci-slice` (`ir.v1`) envelope
+//! validation, and fail-closed deserialization for `decide extract` (`failure.v1` and `pr.v1`).
 
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 /// Supported extraction schemas for `decide extract`.
@@ -55,13 +56,81 @@ impl FromStr for ExtractSchema {
 }
 
 /// Strictly validated `failure.v1` extraction output.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Deserialization requires all four keys (`error_code`, `primary_file`, `line_number`,
+/// `failing_test`) to be explicitly present in JSON (values may be `null`) and rejects
+/// unknown or duplicate fields.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct FailureV1 {
     pub error_code: Option<String>,
     pub primary_file: Option<String>,
     pub line_number: Option<u64>,
     pub failing_test: Option<String>,
+}
+
+struct FailureV1Visitor;
+
+impl<'de> Visitor<'de> for FailureV1Visitor {
+    type Value = FailureV1;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a failure.v1 JSON object with all four required nullable keys")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut error_code: Option<Option<String>> = None;
+        let mut primary_file: Option<Option<String>> = None;
+        let mut line_number: Option<Option<u64>> = None;
+        let mut failing_test: Option<Option<String>> = None;
+
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "error_code" => {
+                    if error_code.is_some() {
+                        return Err(de::Error::duplicate_field("error_code"));
+                    }
+                    error_code = Some(map.next_value()?);
+                }
+                "primary_file" => {
+                    if primary_file.is_some() {
+                        return Err(de::Error::duplicate_field("primary_file"));
+                    }
+                    primary_file = Some(map.next_value()?);
+                }
+                "line_number" => {
+                    if line_number.is_some() {
+                        return Err(de::Error::duplicate_field("line_number"));
+                    }
+                    line_number = Some(map.next_value()?);
+                }
+                "failing_test" => {
+                    if failing_test.is_some() {
+                        return Err(de::Error::duplicate_field("failing_test"));
+                    }
+                    failing_test = Some(map.next_value()?);
+                }
+                other => {
+                    return Err(de::Error::unknown_field(
+                        other,
+                        &["error_code", "primary_file", "line_number", "failing_test"],
+                    ));
+                }
+            }
+        }
+
+        Ok(FailureV1 {
+            error_code: error_code.ok_or_else(|| de::Error::missing_field("error_code"))?,
+            primary_file: primary_file.ok_or_else(|| de::Error::missing_field("primary_file"))?,
+            line_number: line_number.ok_or_else(|| de::Error::missing_field("line_number"))?,
+            failing_test: failing_test.ok_or_else(|| de::Error::missing_field("failing_test"))?,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for FailureV1 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(FailureV1Visitor)
+    }
 }
 
 impl FailureV1 {
@@ -73,6 +142,14 @@ impl FailureV1 {
             );
         }
         Ok(())
+    }
+
+    /// Return `true` when all four fields are `None` (clean / no failure).
+    pub const fn is_all_null(&self) -> bool {
+        self.error_code.is_none()
+            && self.primary_file.is_none()
+            && self.line_number.is_none()
+            && self.failing_test.is_none()
     }
 }
 
@@ -104,40 +181,84 @@ pub enum ExtractedData {
     Pr(PrV1),
 }
 
-/// Parsed view of an `engram-lens ci-slice` (`ir.v1`) JSON document.
-#[derive(Debug, Clone)]
-pub(crate) struct CiSliceEnvelope {
-    pub(crate) stage0_resolved: bool,
-    pub(crate) failure_value: Option<Value>,
-    pub(crate) window: Option<String>,
+#[derive(Debug, Deserialize)]
+struct CiSliceStatsWire {
+    truncated: bool,
 }
 
-/// Inspect `raw` for an `engram-lens ci-slice` (`ir.v1`) JSON envelope.
-pub(crate) fn inspect_ci_slice_envelope(raw: &str) -> Result<Option<CiSliceEnvelope>, String> {
-    let trimmed = raw.trim();
-    if !trimmed.starts_with('{') {
-        return Ok(None);
+#[derive(Debug, Deserialize)]
+struct CiSliceEnvelopeWire {
+    schema: String,
+    stage0_resolved: bool,
+    outcome: String,
+    failure: FailureV1,
+    stats: CiSliceStatsWire,
+    window: String,
+}
+
+/// Validated outcome of parsing a trusted `--from-ci-slice` (`ir.v1`) envelope.
+#[derive(Debug, Clone)]
+pub(crate) enum TrustedStage0Outcome {
+    /// Envelope is complete, untruncated, consistent, and resolved at Stage-0.
+    Resolved(FailureV1),
+    /// Envelope is valid `ir.v1` but unresolved or truncated; extract from `window`.
+    UnresolvedWindow(String),
+}
+
+/// Strictly parse and validate a trusted `engram-lens ci-slice` (`ir.v1`) envelope.
+///
+/// Only called when the caller explicitly opts into Stage-0 mode (`--from-ci-slice`).
+pub(crate) fn parse_trusted_ci_slice_envelope(raw: &str) -> Result<TrustedStage0Outcome, String> {
+    let env: CiSliceEnvelopeWire = serde_json::from_str(raw.trim())
+        .map_err(|err| format!("invalid ci-slice ir.v1 envelope: {err}"))?;
+    if env.schema != "ir.v1" {
+        return Err(format!(
+            "invalid ci-slice envelope schema {:?}; expected \"ir.v1\"",
+            env.schema
+        ));
     }
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
-        return Ok(None);
-    };
-    let is_ir_v1 = map
-        .get("schema")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s == "ir.v1");
-    let has_stage0 = map.contains_key("stage0_resolved");
-    if !is_ir_v1 && !has_stage0 {
-        return Ok(None);
+    env.failure.validate()?;
+
+    let outcome = env.outcome.as_str();
+    if !matches!(outcome, "empty" | "clean" | "failure" | "unknown") {
+        return Err(format!(
+            "invalid ci-slice envelope outcome {outcome:?}; expected empty|clean|failure|unknown"
+        ));
     }
-    let stage0_resolved = map
-        .get("stage0_resolved")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| "ci-slice ir.v1 envelope missing boolean 'stage0_resolved'".to_owned())?;
-    Ok(Some(CiSliceEnvelope {
-        stage0_resolved,
-        failure_value: map.get("failure").cloned(),
-        window: map.get("window").and_then(Value::as_str).map(str::to_owned),
-    }))
+
+    if env.stage0_resolved && !env.stats.truncated {
+        match outcome {
+            "clean" | "empty" => {
+                if !env.failure.is_all_null() {
+                    return Err(format!(
+                        "inconsistent ci-slice envelope: outcome={outcome:?} with non-null failure fields"
+                    ));
+                }
+                return Ok(TrustedStage0Outcome::Resolved(env.failure));
+            }
+            "failure" => {
+                if env.failure.is_all_null() {
+                    return Err(
+                        "inconsistent ci-slice envelope: outcome=\"failure\" with all-null failure fields"
+                            .to_owned(),
+                    );
+                }
+                return Ok(TrustedStage0Outcome::Resolved(env.failure));
+            }
+            _ => {
+                return Err(format!(
+                    "inconsistent ci-slice envelope: stage0_resolved=true with outcome={outcome:?}"
+                ));
+            }
+        }
+    }
+
+    if env.window.trim().is_empty() {
+        return Err(
+            "ci-slice envelope is unresolved/truncated and contains an empty window".to_owned(),
+        );
+    }
+    Ok(TrustedStage0Outcome::UnresolvedWindow(env.window))
 }
 
 /// Strictly deserialize and validate JSON text against `failure.v1` or `pr.v1`.

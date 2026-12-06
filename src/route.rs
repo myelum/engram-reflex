@@ -2,40 +2,43 @@
 //!
 //! Design invariants (D917, D918, D919, Architect Addendum):
 //! - Executes strictly once at subagent/atom spawn (never mutates mid-session `tools[]`).
-//! - Online: sends ONE batched `/api/alpha/decisions` request (`liquid/d1.3-ultra` with
-//!   automatic 429/timeout failover to `perplexity/pplx-decider-v1.3:free`, `<600ms` cap):
+//! - Pinned strictly to `Provider::OpenRouter` `/api/alpha/decisions` (P2-12).
+//! - Online: ONE batched `/api/alpha/decisions` request (`liquid/d1.3-ultra` with automatic
+//!   429/5xx/transport failover to `perplexity/pplx-decider-v1.3:free`, shared `600ms` deadline):
 //!   - Independent `score` (0–3) questions across candidate playbooks -> top `0..=2` above
 //!     threshold (NEVER a single isolated `choice` softmax over playbooks).
-//!   - `noul` (`P(YES) >= 0.90`) questions for `elevated_safety_risk` and `requires_winvm`,
-//!     applied strictly upward-only.
+//!   - `noul` (`P(YES) >= 0.90`) questions for `elevated_safety_risk` and `requires_winvm`.
+//!   - Every requested answer (all scores + both safety `noul`s) must be present, right-typed,
+//!     and finite in range; invalid/missing safety answers conservatively raise `"safety_unverified"`.
 //! - Offline (`--offline`, `DECIDE_OFFLINE=1`, `.engram/no-egress`): zero sockets dialed;
 //!   deterministic `<20ms` Rust BM25 + keyword/tag scorer.
-//! - Fail-closed `roles.json` upward-only floor clamp: `security`, `data-safety`, `windows`,
-//!   `navo-fs`, `unsafe-ffi`, and high-safety roles clamp `recommended_tier` upward and
-//!   NEVER downgrade.
+//! - Fail-closed `roles.json` upward-only floor clamp: validates catalog/roles, evaluates
+//!   conditional `when` entries, and never downgrades safety domains or elevated roles.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::path::PathBuf;
-use std::str::FromStr;
-use std::time::Instant;
-
-use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 use crate::client::Client;
+use crate::config::Provider;
 use crate::param_profiles::{
     DECIDE_ROUTE_MODEL_ENV, DEFAULT_ROUTE_FALLBACK_MODEL, DEFAULT_ROUTE_MODEL,
     resolve_env_model_with,
 };
 use crate::route_offline::{
-    RolesCatalog, clamp_tier_upward, detect_deterministic_risk_flags, load_playbooks,
+    ClampContext, RolesCatalog, clamp_tier_upward, detect_deterministic_risk_flags, load_playbooks,
     load_roles_catalog, score_playbooks_offline, select_mcp_profile,
+};
+pub use crate::route_types::{
+    PlaybookScore, PlaybookSpec, RouteBackend, RouteOptions, RouteResult, Tier,
 };
 use crate::types::{DecisionRequest, DecisionResponse, Question};
 use crate::workflows::truncate_chars_owned;
 
-/// Default online timeout cap for spawn-time `decide route` (D917).
+/// Default online shared wall-clock deadline cap for spawn-time `decide route` (D917).
 pub const DEFAULT_ROUTE_TIMEOUT_MS: u64 = 600;
+
+/// Maximum raw brief bytes accepted by `decide route` before parsing (64 KiB, P2-9).
+pub const MAX_ROUTE_BRIEF_BYTES: usize = 64 * 1024;
 
 /// Maximum playbooks selected at spawn time (D918: strictly `0..=2`).
 pub const MAX_SELECTED_PLAYBOOKS: usize = 2;
@@ -56,118 +59,6 @@ const PLAYBOOK_SCORE_RUBRIC: [&str; 4] = [
     "3: essential playbook directly matching this brief's core risk or workflow",
 ];
 
-/// Ordered effort / capability tier (strictly monotonic for upward-only clamping).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Tier {
-    Low,
-    Medium,
-    High,
-    XHigh,
-}
-
-impl Tier {
-    /// Wire string representation (`"low"`, `"medium"`, `"high"`, `"xhigh"`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::XHigh => "xhigh",
-        }
-    }
-
-    /// Case-insensitive parser returning `Option<Tier>`.
-    pub fn parse_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "low" => Some(Self::Low),
-            "medium" | "med" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            "xhigh" | "extra-high" | "extra_high" => Some(Self::XHigh),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for Tier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for Tier {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse_str(s).ok_or_else(|| {
-            format!("invalid tier {s:?}; expected 'low', 'medium', 'high', or 'xhigh'")
-        })
-    }
-}
-
-/// Candidate playbook descriptor loaded from `route-manifest.json`, directory, or built-ins.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlaybookSpec {
-    pub id: String,
-    pub description: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub globs: Vec<String>,
-}
-
-/// Per-playbook relevance score (`0.0..=3.0`) emitted for observability.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PlaybookScore {
-    pub id: String,
-    pub score: f64,
-}
-
-/// Execution backend that produced a `RouteResult`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RouteBackend {
-    OpenrouterDecisions,
-    OfflineRust,
-}
-
-/// Runtime options for `route_atom`.
-#[derive(Debug, Clone, Default)]
-pub struct RouteOptions {
-    pub role: Option<String>,
-    pub paths: Vec<String>,
-    pub requested_tier: Option<Tier>,
-    pub manifest_path: Option<PathBuf>,
-    pub playbooks_dir: Option<PathBuf>,
-    pub roles_path: Option<PathBuf>,
-    pub max_playbooks: Option<usize>,
-    pub min_score: Option<f64>,
-    pub model: Option<String>,
-    pub timeout_ms: Option<u64>,
-    pub offline: bool,
-}
-
-/// Typed `route.v1` spawn-time routing decision emitted by `decide route`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RouteResult {
-    pub ok: bool,
-    pub schema: String,
-    pub selected_playbooks: Vec<String>,
-    pub mcp_profile: String,
-    pub recommended_tier: Tier,
-    pub risk_flags: Vec<String>,
-    pub floor_applied: bool,
-    pub backend: RouteBackend,
-    pub model: Option<String>,
-    pub fallback_used: bool,
-    pub offline: bool,
-    pub latency_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub playbook_scores: Option<Vec<PlaybookScore>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
 /// Route an atom/subagent brief once at spawn time into `0..=2` playbooks, MCP profile,
 /// risk flags, and a `roles.json`-clamped tier (`route.v1`).
 pub fn route_atom(
@@ -176,6 +67,11 @@ pub fn route_atom(
     opts: &RouteOptions,
 ) -> Result<RouteResult, String> {
     let started = Instant::now();
+    if brief.len() > MAX_ROUTE_BRIEF_BYTES {
+        return Err(format!(
+            "route brief exceeds maximum size of {MAX_ROUTE_BRIEF_BYTES} bytes"
+        ));
+    }
     if brief.trim().is_empty() {
         return Err("route brief cannot be empty".to_owned());
     }
@@ -184,7 +80,7 @@ pub fn route_atom(
     route_with_catalogs(client, brief, &playbooks, &roles, opts, started)
 }
 
-/// Route an atom brief using pre-loaded playbook and role catalogs (ideal for library callers/tests).
+/// Route an atom brief using pre-loaded playbook and role catalogs.
 pub fn route_with_catalogs(
     client: &Client,
     brief: &str,
@@ -193,9 +89,15 @@ pub fn route_with_catalogs(
     opts: &RouteOptions,
     started: Instant,
 ) -> Result<RouteResult, String> {
+    if brief.len() > MAX_ROUTE_BRIEF_BYTES {
+        return Err(format!(
+            "route brief exceeds maximum size of {MAX_ROUTE_BRIEF_BYTES} bytes"
+        ));
+    }
     if brief.trim().is_empty() {
         return Err("route brief cannot be empty".to_owned());
     }
+    roles.validate()?;
     let max_k = opts
         .max_playbooks
         .unwrap_or(MAX_SELECTED_PLAYBOOKS)
@@ -203,12 +105,24 @@ pub fn route_with_catalogs(
     let min_score = opts.min_score.unwrap_or(DEFAULT_ROUTE_MIN_SCORE);
     let is_offline = client.is_offline() || opts.offline;
 
-    let mut risk_flags = detect_deterministic_risk_flags(brief, &opts.paths, opts.role.as_deref());
+    let risk_flags = detect_deterministic_risk_flags(brief, &opts.paths, opts.role.as_deref());
+
+    // Validate role/catalog resolution up front (fail closed on unknown role/alias before any I/O).
+    let _ = clamp_tier_upward(
+        roles,
+        &ClampContext {
+            role: opts.role.as_deref(),
+            requested_tier: opts.requested_tier,
+            context: opts.context.as_deref(),
+            brief,
+            risk_flags: &risk_flags,
+        },
+    )?;
 
     // Zero-egress guard checked strictly BEFORE reading API keys, DNS, or dialing sockets.
     if is_offline {
         let scores = score_playbooks_offline(brief, &opts.paths, playbooks);
-        return Ok(finalize_route(FinalizeInput {
+        return finalize_route(FinalizeInput {
             brief,
             opts,
             roles,
@@ -222,64 +136,119 @@ pub fn route_with_catalogs(
             offline: true,
             latency_ms: elapsed_millis(started),
             error: None,
-        }));
+        });
     }
 
-    let timeout_ms = opts.timeout_ms.unwrap_or(DEFAULT_ROUTE_TIMEOUT_MS);
+    execute_online_route(OnlineRouteCtx {
+        client,
+        brief,
+        playbooks,
+        roles,
+        opts,
+        risk_flags,
+        max_k,
+        min_score,
+        started,
+    })
+}
+
+struct OnlineRouteCtx<'a> {
+    client: &'a Client,
+    brief: &'a str,
+    playbooks: &'a [PlaybookSpec],
+    roles: &'a RolesCatalog,
+    opts: &'a RouteOptions,
+    risk_flags: BTreeSet<String>,
+    max_k: usize,
+    min_score: f64,
+    started: Instant,
+}
+
+fn execute_online_route(mut ctx: OnlineRouteCtx<'_>) -> Result<RouteResult, String> {
+    let timeout_ms = ctx.opts.timeout_ms.unwrap_or(DEFAULT_ROUTE_TIMEOUT_MS);
     if timeout_ms == 0 {
         return Err("timeout_ms must be positive".to_owned());
     }
+    let deadline = ctx.started + Duration::from_millis(timeout_ms);
     let primary_model = resolve_env_model_with(
-        opts.model.as_deref(),
+        ctx.opts.model.as_deref(),
         DECIDE_ROUTE_MODEL_ENV,
         DEFAULT_ROUTE_MODEL,
         |name| std::env::var(name).ok(),
     );
 
-    let req = build_batched_route_request(brief, playbooks, opts, timeout_ms);
-    let resp = client.decide_with_failover(&req, &primary_model, DEFAULT_ROUTE_FALLBACK_MODEL);
+    let req = build_batched_route_request(ctx.brief, ctx.playbooks, ctx.opts, timeout_ms);
+    let outcome = ctx.client.decide_with_failover_deadline(
+        &req,
+        &primary_model,
+        DEFAULT_ROUTE_FALLBACK_MODEL,
+        deadline,
+    );
+    let resp = outcome.response;
 
-    if resp.ok
-        && let Some(scores) = parse_batched_scores(playbooks, &resp)
-    {
-        apply_noul_risk_flags(&resp, &mut risk_flags);
-        let used_failover = opts.model.is_none() && resp.model != primary_model;
-        return Ok(finalize_route(FinalizeInput {
-            brief,
-            opts,
-            roles,
-            scores,
-            risk_flags,
-            max_k,
-            min_score,
-            backend: RouteBackend::OpenrouterDecisions,
-            model: Some(resp.model),
-            fallback_used: used_failover,
-            offline: false,
-            latency_ms: elapsed_millis(started),
-            error: None,
-        }));
+    if resp.ok {
+        match validate_and_parse_route_batch(ctx.playbooks, &resp) {
+            Ok((scores, noul_flags)) => {
+                ctx.risk_flags.extend(noul_flags);
+                return finalize_route(FinalizeInput {
+                    brief: ctx.brief,
+                    opts: ctx.opts,
+                    roles: ctx.roles,
+                    scores,
+                    risk_flags: ctx.risk_flags,
+                    max_k: ctx.max_k,
+                    min_score: ctx.min_score,
+                    backend: RouteBackend::OpenrouterDecisions,
+                    model: Some(resp.model),
+                    fallback_used: outcome.failover_used,
+                    offline: false,
+                    latency_ms: elapsed_millis(ctx.started),
+                    error: None,
+                });
+            }
+            Err(validation_err) => {
+                // Missing/invalid safety answers MUST NOT be interpreted as safe:
+                // raise `safety_unverified` so the fail-closed floor clamps upward to High.
+                ctx.risk_flags.insert("safety_unverified".to_owned());
+                let scores = score_playbooks_offline(ctx.brief, &ctx.opts.paths, ctx.playbooks);
+                return finalize_route(FinalizeInput {
+                    brief: ctx.brief,
+                    opts: ctx.opts,
+                    roles: ctx.roles,
+                    scores,
+                    risk_flags: ctx.risk_flags,
+                    max_k: ctx.max_k,
+                    min_score: ctx.min_score,
+                    backend: RouteBackend::OfflineRust,
+                    model: None,
+                    fallback_used: true,
+                    offline: false,
+                    latency_ms: elapsed_millis(ctx.started),
+                    error: Some(validation_err),
+                });
+            }
+        }
     }
 
     let err_msg = resp
         .error
-        .unwrap_or_else(|| "incomplete batched decisions response".to_owned());
-    let scores = score_playbooks_offline(brief, &opts.paths, playbooks);
-    Ok(finalize_route(FinalizeInput {
-        brief,
-        opts,
-        roles,
+        .unwrap_or_else(|| "online decisions routing failed".to_owned());
+    let scores = score_playbooks_offline(ctx.brief, &ctx.opts.paths, ctx.playbooks);
+    finalize_route(FinalizeInput {
+        brief: ctx.brief,
+        opts: ctx.opts,
+        roles: ctx.roles,
         scores,
-        risk_flags,
-        max_k,
-        min_score,
+        risk_flags: ctx.risk_flags,
+        max_k: ctx.max_k,
+        min_score: ctx.min_score,
         backend: RouteBackend::OfflineRust,
         model: None,
         fallback_used: true,
         offline: resp.offline,
-        latency_ms: elapsed_millis(started),
+        latency_ms: elapsed_millis(ctx.started),
         error: Some(err_msg),
-    }))
+    })
 }
 
 fn build_batched_route_request(
@@ -342,39 +311,74 @@ fn build_batched_route_request(
         text: lines.join("\n"),
         questions,
         media_paths: Vec::new(),
-        provider: None,
+        // Pin explicitly to OpenRouter so a Gemini default provider can never intercept route (P2-12).
+        provider: Some(Provider::OpenRouter),
         model: opts.model.clone(),
         timeout_ms: Some(timeout_ms),
     }
 }
 
-fn parse_batched_scores(
+/// Strictly validate that every requested playbook score (`0.0..=3.0` finite) and BOTH safety
+/// `noul` answers (`0.0..=1.0` finite) exist and have the expected type (P1-7).
+fn validate_and_parse_route_batch(
     playbooks: &[PlaybookSpec],
     resp: &DecisionResponse,
-) -> Option<Vec<PlaybookScore>> {
+) -> Result<(Vec<PlaybookScore>, Vec<String>), String> {
     let mut scores = Vec::with_capacity(playbooks.len());
     for (idx, pb) in playbooks.iter().enumerate() {
         let qid = format!("pb_{idx}");
-        let score = resp.answers.get(&qid).and_then(|ans| ans.as_score())?;
+        let ans = resp
+            .answers
+            .get(&qid)
+            .ok_or_else(|| format!("incomplete route batch: missing score answer {qid}"))?;
+        if ans.kind != "score" {
+            return Err(format!(
+                "invalid route batch: {qid} expected type 'score', got {:?}",
+                ans.kind
+            ));
+        }
+        let Some(score) = ans.as_score() else {
+            return Err(format!("invalid route batch: {qid} missing numeric score"));
+        };
+        if !score.is_finite() || !(0.0..=3.0).contains(&score) {
+            return Err(format!(
+                "invalid route batch: {qid} score {score} outside finite 0..=3 range"
+            ));
+        }
         scores.push(PlaybookScore {
             id: pb.id.clone(),
             score: (score * 1000.0).round() / 1000.0,
         });
     }
-    Some(scores)
-}
 
-fn apply_noul_risk_flags(resp: &DecisionResponse, risk_flags: &mut BTreeSet<String>) {
+    let mut noul_flags = Vec::new();
     for qid in ["elevated_safety_risk", "requires_winvm"] {
-        let p_yes = resp
+        let ans = resp
             .answers
             .get(qid)
-            .and_then(|ans| ans.probabilities.get("true").copied())
-            .unwrap_or(0.0);
+            .ok_or_else(|| format!("incomplete route batch: missing safety answer {qid}"))?;
+        if ans.kind != "noul" || ans.as_bool().is_none() {
+            return Err(format!(
+                "invalid route batch: {qid} expected type 'noul', got {:?}",
+                ans.kind
+            ));
+        }
+        let Some(p_yes) = ans.probabilities.get("true").copied() else {
+            return Err(format!(
+                "invalid route batch: {qid} missing 'true' probability"
+            ));
+        };
+        if !p_yes.is_finite() || !(0.0..=1.0).contains(&p_yes) {
+            return Err(format!(
+                "invalid route batch: {qid} probability {p_yes} outside finite 0..=1 range"
+            ));
+        }
         if p_yes >= NOUL_RISK_THRESHOLD {
-            risk_flags.insert(qid.to_owned());
+            noul_flags.push(qid.to_owned());
         }
     }
+
+    Ok((scores, noul_flags))
 }
 
 struct FinalizeInput<'a> {
@@ -393,7 +397,7 @@ struct FinalizeInput<'a> {
     error: Option<String>,
 }
 
-fn finalize_route(input: FinalizeInput<'_>) -> RouteResult {
+fn finalize_route(input: FinalizeInput<'_>) -> Result<RouteResult, String> {
     let mut ranked = input.scores;
     ranked.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
 
@@ -406,14 +410,18 @@ fn finalize_route(input: FinalizeInput<'_>) -> RouteResult {
 
     let (recommended_tier, floor_applied) = clamp_tier_upward(
         input.roles,
-        input.opts.role.as_deref(),
-        input.opts.requested_tier,
-        &input.risk_flags,
-    );
+        &ClampContext {
+            role: input.opts.role.as_deref(),
+            requested_tier: input.opts.requested_tier,
+            context: input.opts.context.as_deref(),
+            brief: input.brief,
+            risk_flags: &input.risk_flags,
+        },
+    )?;
     let mcp_profile =
         select_mcp_profile(input.brief, input.opts.role.as_deref(), &input.risk_flags);
 
-    RouteResult {
+    Ok(RouteResult {
         ok: true,
         schema: "route.v1".to_owned(),
         selected_playbooks,
@@ -428,7 +436,7 @@ fn finalize_route(input: FinalizeInput<'_>) -> RouteResult {
         latency_ms: input.latency_ms,
         playbook_scores: Some(ranked),
         error: input.error,
-    }
+    })
 }
 
 fn elapsed_millis(started: Instant) -> u64 {

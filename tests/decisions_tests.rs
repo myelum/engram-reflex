@@ -16,10 +16,11 @@ use tempfile::TempDir;
 
 use engram_reflex::secret::{expand_tilde_with_env, load_api_key_with_env, parse_env_file};
 use engram_reflex::{
-    Client, Config, DECIDE_BASE_URL_ENV, DECIDE_OFFLINE_ENV, DecisionRequest,
-    ENGRAM_RERANK_OFFLINE_ENV, Provider, Question, RerankResult, SecretString, WorkflowOptions,
-    check_ui, find_no_egress_sentinel, rerank_engram, review_risk, triage_memory,
-    validate_base_url,
+    Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, DECIDE_BASE_URL_ENV,
+    DECIDE_CUSTOM_API_KEY_ENV, DECIDE_OFFLINE_ENV, DecisionRequest, ENGRAM_RERANK_OFFLINE_ENV,
+    Provider, Question, RerankResult, SecretString, WorkflowOptions, check_ui,
+    find_no_egress_sentinel, rerank_engram, review_risk, triage_memory, validate_base_url,
+    validate_base_url_with_policy,
 };
 
 const SAMPLE_PNG_B64: &str =
@@ -1298,9 +1299,10 @@ fn secret_expand_tilde_falls_back_to_windows_userprofile() {
 fn config_base_url_and_offline_env_overrides_and_validation() {
     let tmp = TempDir::new().expect("tempdir");
     let cfg_path = tmp.path().join("config.json");
+    // Custom non-OpenRouter gateway requires explicit opt-in (`allow_custom_base_url: true`).
     std::fs::write(
         &cfg_path,
-        r#"{"base_url":"https://gw.corp.example/v1/decisions","offline":false}"#,
+        r#"{"base_url":"https://gw.corp.example/v1/decisions","allow_custom_base_url":true,"offline":false}"#,
     )
     .expect("write config");
 
@@ -1309,6 +1311,7 @@ fn config_base_url_and_offline_env_overrides_and_validation() {
         loaded.base_url.as_deref(),
         Some("https://gw.corp.example/v1/decisions")
     );
+    assert!(loaded.allow_custom_base_url);
     assert!(!loaded.offline);
 
     let client = Client::new(loaded).expect("client from config");
@@ -1320,6 +1323,7 @@ fn config_base_url_and_offline_env_overrides_and_validation() {
     // DECIDE_BASE_URL overrides config.json base_url; DECIDE_OFFLINE / ENGRAM_RERANK_OFFLINE force offline.
     let env_overridden = Config::load_with_env(Some(&cfg_path), |var| match var {
         v if v == DECIDE_BASE_URL_ENV => Some("http://127.0.0.1:8080/decisions".to_owned()),
+        v if v == DECIDE_ALLOW_CUSTOM_BASE_URL_ENV => Some("1".to_owned()),
         v if v == DECIDE_OFFLINE_ENV => Some("1".to_owned()),
         _ => None,
     })
@@ -1337,9 +1341,15 @@ fn config_base_url_and_offline_env_overrides_and_validation() {
     .expect("alias offline");
     assert!(alias_offline.offline);
 
+    // Default policy rejects untrusted hosts and plaintext HTTP.
+    assert!(validate_base_url("https://openrouter.ai/api/alpha/decisions").is_ok());
+    assert!(validate_base_url("https://evil.example/v1").is_err());
+    assert!(validate_base_url("http://127.0.0.1:8080/v1").is_err());
     assert!(validate_base_url("ftp://bad.example/v1").is_err());
     assert!(validate_base_url("   ").is_err());
     assert!(validate_base_url("https://").is_err());
+    assert!(validate_base_url_with_policy("http://evil.example/v1", true).is_err());
+    assert!(validate_base_url_with_policy("http://127.0.0.1:8080/v1", true).is_ok());
     assert!(
         Config::load_with_env(Some(&cfg_path), |var| {
             (var == DECIDE_BASE_URL_ENV).then(|| "file:///etc/passwd".to_owned())
@@ -1461,6 +1471,7 @@ fn decide_binary_offline_flag_and_env_block_egress() {
     let flag_out = std::process::Command::new(&bin)
         .env("OPENROUTER_API_KEY", "or-live-key-should-not-be-used")
         .env(DECIDE_BASE_URL_ENV, &gw_url)
+        .env(DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, "1")
         .env_remove(DECIDE_OFFLINE_ENV)
         .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
         .current_dir(tmp.path())
@@ -1489,6 +1500,7 @@ fn decide_binary_offline_flag_and_env_block_egress() {
         let env_out = std::process::Command::new(&bin)
             .env("OPENROUTER_API_KEY", "or-live-key-should-not-be-used")
             .env(DECIDE_BASE_URL_ENV, &gw_url)
+            .env(DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, "1")
             .env_remove(DECIDE_OFFLINE_ENV)
             .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
             .env(env_key, "1")
@@ -1544,6 +1556,7 @@ fn decide_binary_no_egress_sentinel_and_offline_fail_closed() {
     let sentinel_rr = std::process::Command::new(&bin)
         .env("OPENROUTER_API_KEY", "or-live-key-should-not-be-used")
         .env(DECIDE_BASE_URL_ENV, &gw_url)
+        .env(DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, "1")
         .env_remove(DECIDE_OFFLINE_ENV)
         .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
         .current_dir(&work_sub)
@@ -1575,6 +1588,7 @@ fn decide_binary_no_egress_sentinel_and_offline_fail_closed() {
     let sentinel_ask = std::process::Command::new(&bin)
         .env("OPENROUTER_API_KEY", "or-live-key-should-not-be-used")
         .env(DECIDE_BASE_URL_ENV, &gw_url)
+        .env(DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, "1")
         .env_remove(DECIDE_OFFLINE_ENV)
         .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
         .current_dir(&work_sub)
@@ -1656,8 +1670,10 @@ fn decide_binary_routes_to_custom_decide_base_url_gateway() {
     std::fs::write(&empty_cfg, "{}").expect("write cfg");
 
     let output = std::process::Command::new(&bin)
-        .env("OPENROUTER_API_KEY", "corp-gw-token-123456")
+        .env(DECIDE_CUSTOM_API_KEY_ENV, "corp-gw-token-123456")
         .env(DECIDE_BASE_URL_ENV, server.url("/corp/v1/decisions"))
+        .env(DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, "1")
+        .env_remove("OPENROUTER_API_KEY")
         .env_remove(DECIDE_OFFLINE_ENV)
         .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
         .current_dir(tmp.path())

@@ -6,17 +6,15 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
-use engram_reflex::secret::expand_tilde;
 use engram_reflex::{
-    Client, Config, DecisionRequest, Provider, Question, WorkflowOptions, check_ui,
-    find_no_egress_sentinel, offline_env_reason_with_env, rerank_engram, review_risk,
+    Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, DecisionRequest, Provider, Question,
+    WorkflowOptions, check_ui, offline_env_reason_with_env, rerank_engram, review_risk,
     triage_memory,
 };
 
 use crate::cli_io::{load_boot_packet, load_diff_input, read_text_arg};
 use crate::cli_v2::{
-    ExtractCmdArgs, RouteCmdArgs, extract_no_egress_sentinel, route_no_egress_sentinel,
-    run_extract, run_route,
+    ExtractCmdArgs, RouteCmdArgs, check_command_no_egress, run_extract, run_route,
 };
 
 /// Lean System-1 calibrated decision CLI (OpenRouter + Gemini Decisions API).
@@ -37,6 +35,10 @@ pub struct Cli {
     /// Disable all outbound HTTP requests (zero-egress mode)
     #[arg(long, global = true)]
     pub offline: bool,
+
+    /// Explicitly opt into a custom DECIDE_BASE_URL gateway (uses DECIDE_CUSTOM_API_KEY)
+    #[arg(long, global = true)]
+    pub allow_custom_base_url: bool,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -224,7 +226,13 @@ pub fn execute_cli(cli: &Cli, injected_client: Option<&Client>) -> Result<(Value
             }
         }
         None => {
-            let cfg = Config::load(cli.config.as_deref())?;
+            let allow_custom = cli.allow_custom_base_url;
+            let cfg = Config::load_with_env(cli.config.as_deref(), |name| {
+                if allow_custom && name == DECIDE_ALLOW_CUSTOM_BASE_URL_ENV {
+                    return Some("1".to_owned());
+                }
+                std::env::var(name).ok()
+            })?;
             let cfg_offline = cfg.offline;
             let mut created = Client::new(cfg)?;
             if let Some(reason) = resolve_offline_reason(cli, cfg_offline) {
@@ -247,11 +255,8 @@ fn resolve_offline_reason(cli: &Cli, config_offline: bool) -> Option<String> {
     if let Some(reason) = offline_env_reason_with_env(|name| std::env::var(name).ok()) {
         return Some(reason);
     }
-    if let Some(sentinel) = detect_command_no_egress_sentinel(&cli.command) {
-        return Some(format!(
-            "offline mode: zero-egress sentinel found at {}",
-            sentinel.display()
-        ));
+    if let Some(reason) = check_command_no_egress(&cli.command).offline_reason() {
+        return Some(reason);
     }
     if config_offline {
         return Some("offline mode enabled via config".to_owned());
@@ -259,23 +264,9 @@ fn resolve_offline_reason(cli: &Cli, config_offline: bool) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn detect_command_no_egress_sentinel(command: &Commands) -> Option<PathBuf> {
-    let hint = match command {
-        Commands::RerankEngram {
-            root: Some(spec), ..
-        }
-        | Commands::ReviewRisk {
-            repo: Some(spec), ..
-        } => find_no_egress_sentinel(&expand_tilde(spec)),
-        Commands::Extract(args) => extract_no_egress_sentinel(args),
-        Commands::Route(args) => route_no_egress_sentinel(args),
-        _ => None,
-    };
-    hint.or_else(|| {
-        std::env::current_dir()
-            .ok()
-            .and_then(|cwd| find_no_egress_sentinel(&cwd))
-    })
+    check_command_no_egress(command).triggered_path()
 }
 
 fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {

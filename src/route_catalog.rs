@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::route::PlaybookSpec;
+use crate::route::{PlaybookSpec, Tier};
 use crate::secret::expand_tilde;
 
 /// Default playbooks directory when neither `--manifest` nor `--playbooks-dir` is given.
@@ -124,6 +124,66 @@ pub struct RolesCatalog {
     pub roles: BTreeMap<String, RoleEntry>,
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
+    /// Distinguishes an absent default roles file from a loaded catalog.
+    #[serde(skip)]
+    pub absent: bool,
+}
+
+impl RolesCatalog {
+    /// Construct an absent-catalog marker (triggers fail-closed conservative `Tier::High` floor).
+    pub fn absent() -> Self {
+        Self {
+            roles: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            absent: true,
+        }
+    }
+
+    /// Return `true` when this catalog was loaded (not an absent default file).
+    pub const fn is_loaded(&self) -> bool {
+        !self.absent
+    }
+
+    /// Strictly validate that `roles.json` is non-empty, all pool/effort tiers are valid,
+    /// and every alias resolves to a defined role.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.absent {
+            return Ok(());
+        }
+        if self.roles.is_empty() {
+            return Err("invalid roles.json: 'roles' map must be non-empty".to_owned());
+        }
+        for (role_name, entry) in &self.roles {
+            if entry.pool.is_empty() {
+                return Err(format!(
+                    "invalid roles.json: role {role_name:?} must have at least one pool entry"
+                ));
+            }
+            for pool_entry in &entry.pool {
+                if Tier::parse_str(&pool_entry.effort).is_none() {
+                    return Err(format!(
+                        "invalid roles.json: role {role_name:?} has unrecognized pool effort {:?}",
+                        pool_entry.effort
+                    ));
+                }
+            }
+            for effort in &entry.efforts {
+                if Tier::parse_str(effort).is_none() {
+                    return Err(format!(
+                        "invalid roles.json: role {role_name:?} has unrecognized effort {effort:?}"
+                    ));
+                }
+            }
+        }
+        for (alias, target) in &self.aliases {
+            if !self.roles.contains_key(target) {
+                return Err(format!(
+                    "invalid roles.json: alias {alias:?} points to unknown role {target:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Single role definition inside `roles.json`.
@@ -146,26 +206,37 @@ pub struct RolePoolEntry {
     pub when: Option<String>,
 }
 
-/// Load a `RolesCatalog` from an explicit path or default `~/.config/crew/roles.json`.
+/// Load and strictly validate a `RolesCatalog` from an explicit path or default
+/// `~/.config/crew/roles.json`.
 pub fn load_roles_catalog(explicit_path: Option<&Path>) -> Result<RolesCatalog, String> {
     if let Some(path) = explicit_path {
         let raw = fs::read_to_string(path)
             .map_err(|err| format!("failed to read roles file {}: {err}", path.display()))?;
-        return serde_json::from_str(&raw)
-            .map_err(|err| format!("invalid roles JSON {}: {err}", path.display()));
+        let catalog: RolesCatalog = serde_json::from_str(&raw)
+            .map_err(|err| format!("invalid roles JSON {}: {err}", path.display()))?;
+        catalog.validate()?;
+        return Ok(catalog);
     }
     let default_path = expand_tilde(DEFAULT_ROLES_PATH);
-    if !default_path.is_file() {
-        return Ok(RolesCatalog::default());
-    }
-    let raw = fs::read_to_string(&default_path).map_err(|err| {
-        format!(
-            "failed to read roles file {}: {err}",
+    match fs::symlink_metadata(&default_path) {
+        Ok(_) => {
+            let raw = fs::read_to_string(&default_path).map_err(|err| {
+                format!(
+                    "failed to read roles file {}: {err}",
+                    default_path.display()
+                )
+            })?;
+            let catalog: RolesCatalog = serde_json::from_str(&raw)
+                .map_err(|err| format!("invalid roles JSON {}: {err}", default_path.display()))?;
+            catalog.validate()?;
+            Ok(catalog)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(RolesCatalog::absent()),
+        Err(err) => Err(format!(
+            "failed to stat default roles file {}: {err}",
             default_path.display()
-        )
-    })?;
-    serde_json::from_str(&raw)
-        .map_err(|err| format!("invalid roles JSON {}: {err}", default_path.display()))
+        )),
+    }
 }
 
 /// Load candidate playbooks from an explicit manifest, a playbooks directory,

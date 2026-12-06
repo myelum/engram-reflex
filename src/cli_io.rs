@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{self, Read as _};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,30 +14,69 @@ use engram_reflex::secret::expand_tilde;
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
 const SUBPROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_SUBPROCESS_ERR_CHARS: usize = 300;
+const DEFAULT_TEXT_ARG_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Resolve inline text, `@path` file contents, or `-` stdin.
-pub fn read_text_arg(value: Option<&str>) -> Result<String, String> {
+/// Stream UTF-8 text from `reader` with a hard byte cap, rejecting overflow before full buffering.
+pub fn read_bounded_reader<R: io::Read>(
+    reader: R,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, String> {
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut buf = Vec::new();
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read {label}: {err}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "{label} exceeds maximum input limit of {max_bytes} bytes"
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| format!("{label} is not valid UTF-8: {err}"))
+}
+
+/// Stream UTF-8 text from a file path with a hard byte cap.
+pub fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<String, String> {
+    if !path.is_file() {
+        return Err(format!("{label} file not found: {}", path.display()));
+    }
+    let file = fs::File::open(path)
+        .map_err(|err| format!("failed to open {label} {}: {err}", path.display()))?;
+    read_bounded_reader(file, max_bytes, label)
+}
+
+/// Resolve inline text, `@path` file contents, or `-` stdin with an explicit byte cap.
+pub fn read_text_arg_bounded(
+    value: Option<&str>,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, String> {
     let Some(raw) = value else {
         return Ok(String::new());
     };
     if raw == "-" {
-        let mut buf = String::new();
-        io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|err| format!("failed to read stdin: {err}"))?;
-        return Ok(buf);
+        return read_bounded_reader(io::stdin().lock(), max_bytes, label);
     }
     if let Some(file_spec) = raw.strip_prefix('@')
         && !file_spec.is_empty()
     {
         let path = expand_tilde(file_spec);
-        if !path.is_file() {
-            return Err(format!("input file not found: {}", path.display()));
-        }
-        return fs::read_to_string(&path)
-            .map_err(|err| format!("failed to read input file {}: {err}", path.display()));
+        return read_bounded_file(&path, max_bytes, label);
+    }
+    if raw.len() > max_bytes {
+        return Err(format!(
+            "{label} exceeds maximum input limit of {max_bytes} bytes"
+        ));
     }
     Ok(raw.to_owned())
+}
+
+/// Resolve inline text, `@path` file contents, or `-` stdin.
+pub fn read_text_arg(value: Option<&str>) -> Result<String, String> {
+    read_text_arg_bounded(value, DEFAULT_TEXT_ARG_MAX_BYTES, "input")
 }
 
 /// Load an Engram boot packet from `--boot-json` (path or `-`) or `engram --read-only boot`.

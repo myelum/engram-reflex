@@ -427,6 +427,7 @@ fn zero_egress_socket_proof_for_extract_and_route() {
             log_file.to_str().expect("utf8"),
         ])
         .env("DECIDE_BASE_URL", probe.url("/api/alpha/decisions"))
+        .env("DECIDE_ALLOW_CUSTOM_BASE_URL", "1")
         .env_remove("OPENROUTER_API_KEY")
         .env_remove("DECIDE_OFFLINE")
         .output()
@@ -444,6 +445,7 @@ fn zero_egress_socket_proof_for_extract_and_route() {
     let out_env = Command::new(bin)
         .args(["route", "--brief", "Fix typo in README.md"])
         .env("DECIDE_BASE_URL", "http://127.0.0.1:9/api/alpha/decisions")
+        .env("DECIDE_ALLOW_CUSTOM_BASE_URL", "1")
         .env("DECIDE_OFFLINE", "1")
         .env_remove("OPENROUTER_API_KEY")
         .output()
@@ -554,23 +556,28 @@ fn stage0_resolved_ci_slice_short_circuits_with_zero_network_calls() {
     let ci_slice_json = json!({
         "schema": "ir.v1",
         "stage0_resolved": true,
-        "outcome": "failed",
+        "outcome": "failure",
         "failure": {
             "error_code": "E0308",
             "primary_file": "crates/navo-fs/src/durable_replace_unix.rs",
             "line_number": 142,
             "failing_test": "unix_stage_dir_cleanup"
         },
+        "stats": { "truncated": false },
         "window": "error[E0308]..."
     })
     .to_string();
 
     let started = Instant::now();
+    let stage0_opts = ExtractOptions {
+        from_ci_slice: true,
+        ..ExtractOptions::default()
+    };
     let res = extract(
         &client,
         ExtractSchema::FailureV1,
         &ci_slice_json,
-        &ExtractOptions::default(),
+        &stage0_opts,
     )
     .expect("stage0 passthrough");
     assert!(started.elapsed() < Duration::from_millis(20));
@@ -591,12 +598,15 @@ fn stage0_resolved_ci_slice_short_circuits_with_zero_network_calls() {
     let broken_stage0 = json!({
         "schema": "ir.v1",
         "stage0_resolved": true,
+        "outcome": "failure",
         "failure": {
             "error_code": "E0308",
             "primary_file": "a.rs",
             "line_number": 0,
             "failing_test": null
-        }
+        },
+        "stats": { "truncated": false },
+        "window": ""
     })
     .to_string();
     assert!(
@@ -604,7 +614,7 @@ fn stage0_resolved_ci_slice_short_circuits_with_zero_network_calls() {
             &client,
             ExtractSchema::FailureV1,
             &broken_stage0,
-            &ExtractOptions::default()
+            &stage0_opts
         )
         .is_err()
     );
@@ -655,12 +665,13 @@ fn extract_online_zdr_payload_and_429_failover_from_luna_to_haiku() {
             SecretString::new("or-test-key-abcdef"),
         );
 
-    // Also test unwrapping `stage0_resolved: false` ci-slice window
+    // Also test unwrapping `stage0_resolved: false` ci-slice window with explicit --from-ci-slice
     let unresolved_ir = json!({
         "schema": "ir.v1",
         "stage0_resolved": false,
-        "outcome": "failed",
+        "outcome": "failure",
         "failure": { "error_code": null, "primary_file": null, "line_number": null, "failing_test": null },
+        "stats": { "truncated": false },
         "window": CASE2_WINVM_SHARING_VIOLATION
     })
     .to_string();
@@ -669,7 +680,10 @@ fn extract_online_zdr_payload_and_429_failover_from_luna_to_haiku() {
         &client,
         ExtractSchema::FailureV1,
         &unresolved_ir,
-        &ExtractOptions::default(),
+        &ExtractOptions {
+            from_ci_slice: true,
+            ..ExtractOptions::default()
+        },
     )
     .expect("extract with failover");
 
@@ -725,7 +739,9 @@ fn extract_fails_closed_on_wrong_type_llm_json_and_cli_emits_zero_stdout() {
     let mut child = Command::new(bin)
         .args(["extract", "--schema", "pr.v1"])
         .env("DECIDE_BASE_URL", server.url("/api/alpha/decisions"))
-        .env("OPENROUTER_API_KEY", "or-test-key-abcdef")
+        .env("DECIDE_ALLOW_CUSTOM_BASE_URL", "1")
+        .env("DECIDE_CUSTOM_API_KEY", "or-test-key-abcdef")
+        .env_remove("OPENROUTER_API_KEY")
         .env_remove("DECIDE_OFFLINE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -944,7 +960,7 @@ fn route_and_rerank_429_failover_chains_work_in_both_directions() {
         panic!("expected filtered rerank");
     };
     assert!(ok);
-    assert!(!stats.fallback_used);
+    assert!(stats.fallback_used);
     assert_eq!(stats.model.as_deref(), Some(DEFAULT_RERANK_FALLBACK_MODEL));
     assert_eq!(packet["data"]["hot"].as_array().expect("hot").len(), 2);
 }
@@ -1220,7 +1236,13 @@ fn cli_supports_playbooks_dir_and_extract_data_only() {
     assert_eq!(route_json["selected_playbooks"], json!(["silent-failures"]));
 
     let mut child = Command::new(bin)
-        .args(["extract", "--schema", "failure.v1", "--data-only"])
+        .args([
+            "extract",
+            "--schema",
+            "failure.v1",
+            "--from-ci-slice",
+            "--data-only",
+        ])
         .env_remove("OPENROUTER_API_KEY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1230,13 +1252,14 @@ fn cli_supports_playbooks_dir_and_extract_data_only() {
     let stage0_green = json!({
         "schema": "ir.v1",
         "stage0_resolved": true,
-        "outcome": "passed",
+        "outcome": "clean",
         "failure": {
             "error_code": null,
             "primary_file": null,
             "line_number": null,
             "failing_test": null
         },
+        "stats": { "truncated": false },
         "window": ""
     })
     .to_string();

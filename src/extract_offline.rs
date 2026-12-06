@@ -1,9 +1,17 @@
 //! Deterministic zero-egress Rust extractors for `failure.v1` and `pr.v1`, plus
 //! ANSI escape stripping.
+//!
+//! Anti-false-clean invariant (P1-8):
+//! - `failure.v1`: harmless compiler warnings in green builds return all-`null`;
+//!   if unresolved failure evidence (`error:`, `FAILED`, `panic`, `linker`, `exit status`,
+//!   etc.) is present without extractable structured fields, fail closed with an error
+//!   instead of returning a misleading all-`null` "clean" result.
+//! - `pr.v1`: safety booleans strip comments before evaluating code tokens so comments like
+//!   `unsafe { /* no unsafe */ }` can never suppress `uses_unsafe_ffi`, and Windows path
+//!   detection covers `src/windows/`, `_windows.rs`, `.ps1`, Win32/NTFS markers broadly.
 
-use std::collections::BTreeSet;
-
-use crate::extract_schema::{FailureV1, PrV1};
+pub use crate::extract_pr_offline::extract_pr_v1_offline;
+use crate::extract_schema::FailureV1;
 
 /// Strip ANSI CSI/OSC escape sequences from raw terminal logs.
 pub fn strip_ansi(input: &str) -> String {
@@ -56,13 +64,15 @@ pub fn strip_ansi(input: &str) -> String {
 
 /// Deterministic `<5ms` Rust extractor for `failure.v1`.
 ///
-/// Strictly ignores compiler `warning:` blocks so green builds with harmless warnings
-/// return all-`null` fields without hallucination.
-pub fn extract_failure_v1_offline(raw: &str) -> FailureV1 {
+/// Ignores compiler `warning:` blocks so green builds with harmless warnings return all-`null`.
+/// Returns `Err` (fail closed) when failure evidence is detected but no structured field can be
+/// extracted, preventing callers (`--data-only`) from mistaking an unparsed failure for a clean run.
+pub fn extract_failure_v1_offline(raw: &str) -> Result<FailureV1, String> {
     let clean = strip_ansi(raw);
     let mut out = FailureV1::default();
     let mut in_warning_block = false;
     let mut in_error_block = false;
+    let mut saw_failure_evidence = false;
     let mut saw_test_attr_in_error = false;
     let mut fallback_os_error: Option<String> = None;
 
@@ -81,27 +91,25 @@ pub fn extract_failure_v1_offline(raw: &str) -> FailureV1 {
         if is_error_or_failure_header(trimmed) {
             in_error_block = true;
             in_warning_block = false;
+            saw_failure_evidence = true;
         }
         if in_warning_block {
             continue;
         }
-
-        if out.error_code.is_none() {
-            if let Some(code) = parse_rustc_error_code(trimmed) {
-                out.error_code = Some(code);
-                in_error_block = true;
-            } else if let Some(win_err) = parse_win32_error_code(trimmed) {
-                out.error_code = Some(win_err);
-                in_error_block = true;
-            } else if fallback_os_error.is_none()
-                && let Some(os_err) = parse_os_error_code(trimmed)
-            {
-                fallback_os_error = Some(os_err);
-            }
+        if has_unresolved_failure_evidence(trimmed) {
+            saw_failure_evidence = true;
         }
+
+        extract_error_codes(
+            trimmed,
+            &mut out,
+            &mut in_error_block,
+            &mut fallback_os_error,
+        );
 
         if let Some(info) = parse_panic_line(trimmed) {
             in_error_block = true;
+            saw_failure_evidence = true;
             if out.failing_test.is_none() {
                 out.failing_test = info.test_name;
             }
@@ -118,6 +126,7 @@ pub fn extract_failure_v1_offline(raw: &str) -> FailureV1 {
         {
             out.failing_test = Some(test_name);
             in_error_block = true;
+            saw_failure_evidence = true;
         }
 
         if in_error_block {
@@ -141,22 +150,37 @@ pub fn extract_failure_v1_offline(raw: &str) -> FailureV1 {
     if out.error_code.is_none() && (in_error_block || out.failing_test.is_some()) {
         out.error_code = fallback_os_error;
     }
-    out
+
+    if saw_failure_evidence && out.is_all_null() {
+        return Err(
+            "unresolved failure evidence detected in log without parseable error_code, file/line, or failing_test (fail-closed)"
+                .to_owned(),
+        );
+    }
+
+    out.validate()?;
+    Ok(out)
 }
 
-/// Deterministic `<5ms` Rust extractor for `pr.v1` diffs and PR summaries.
-pub fn extract_pr_v1_offline(raw: &str) -> PrV1 {
-    let clean = strip_ansi(raw);
-    let touched_crates = extract_touched_crates(&clean);
-    let uses_unsafe_ffi = detect_unsafe_ffi(&clean);
-    let requires_windows_test = detect_windows_requirement(&clean);
-    let breaking_api_change = detect_breaking_api_change(&clean);
-
-    PrV1 {
-        touched_crates,
-        uses_unsafe_ffi,
-        requires_windows_test,
-        breaking_api_change,
+fn extract_error_codes(
+    trimmed: &str,
+    out: &mut FailureV1,
+    in_error_block: &mut bool,
+    fallback_os_error: &mut Option<String>,
+) {
+    if out.error_code.is_some() {
+        return;
+    }
+    if let Some(code) = parse_rustc_error_code(trimmed) {
+        out.error_code = Some(code);
+        *in_error_block = true;
+    } else if let Some(win_err) = parse_win32_error_code(trimmed) {
+        out.error_code = Some(win_err);
+        *in_error_block = true;
+    } else if fallback_os_error.is_none()
+        && let Some(os_err) = parse_os_error_code(trimmed)
+    {
+        *fallback_os_error = Some(os_err);
     }
 }
 
@@ -167,10 +191,34 @@ fn is_warning_header(trimmed: &str) -> bool {
 fn is_error_or_failure_header(trimmed: &str) -> bool {
     trimmed.starts_with("error[")
         || trimmed.starts_with("error:")
+        || trimmed.starts_with("fatal:")
         || trimmed.contains("panicked at")
         || trimmed.starts_with("FAIL [")
         || (trimmed.starts_with("test ") && trimmed.ends_with("FAILED"))
         || trimmed.starts_with("failures:")
+        || trimmed.starts_with("test result: FAILED")
+}
+
+fn has_unresolved_failure_evidence(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("test result: ok.") || lower.contains("; 0 failed;") {
+        return false;
+    }
+    lower.starts_with("error:")
+        || lower.starts_with("fatal:")
+        || lower.contains("linker `")
+        || lower.contains("linker failed")
+        || lower.contains("undefined reference to")
+        || lower.contains("could not compile")
+        || lower.contains("aborting due to")
+        || lower.contains("exit status:")
+        || lower.contains("exit code:")
+        || lower.contains("sigsegv")
+        || lower.contains("sigabrt")
+        || lower.contains("segmentation fault")
+        || lower.contains("assertion failed")
+        || lower.contains("assertion `left == right` failed")
+        || lower.contains("process didn't exit successfully")
 }
 
 fn parse_rustc_error_code(line: &str) -> Option<String> {
@@ -179,9 +227,10 @@ fn parse_rustc_error_code(line: &str) -> Option<String> {
     let end = rest.find(']')?;
     let code = &rest[..end];
     if code.len() == 5 && code.starts_with('E') && code[1..].bytes().all(|b| b.is_ascii_digit()) {
-        return Some(code.to_owned());
+        Some(code.to_owned())
+    } else {
+        None
     }
-    None
 }
 
 fn parse_win32_error_code(line: &str) -> Option<String> {
@@ -191,11 +240,7 @@ fn parse_win32_error_code(line: &str) -> Option<String> {
         .bytes()
         .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
         .count();
-    if len >= 8 {
-        Some(rest[..len].to_owned())
-    } else {
-        None
-    }
+    (len >= 8).then(|| rest[..len].to_owned())
 }
 
 fn parse_os_error_code(line: &str) -> Option<String> {
@@ -203,11 +248,7 @@ fn parse_os_error_code(line: &str) -> Option<String> {
     let idx = lower.find("os error ")?;
     let rest = &line[idx + 9..];
     let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_len > 0 {
-        Some(format!("os error {}", &rest[..digits_len]))
-    } else {
-        None
-    }
+    (digits_len > 0).then(|| format!("os error {}", &rest[..digits_len]))
 }
 
 struct PanicInfo {
@@ -271,7 +312,6 @@ fn split_path_and_line(token: &str) -> Option<(String, u64)> {
     if parts.len() < 2 {
         return None;
     }
-    // Handle `path/file.rs:142:17` or `C:\path\file.rs:142:17`
     let (file_parts, line_str) = if parts.len() >= 3
         && parts[parts.len() - 1].bytes().all(|b| b.is_ascii_digit())
         && parts[parts.len() - 2].bytes().all(|b| b.is_ascii_digit())
@@ -287,11 +327,7 @@ fn split_path_and_line(token: &str) -> Option<(String, u64)> {
         return None;
     }
     let path = file_parts.join(":").replace('\\', "/");
-    if path.contains('.') && !path.starts_with("http") {
-        Some((path, line_num))
-    } else {
-        None
-    }
+    (path.contains('.') && !path.starts_with("http")).then_some((path, line_num))
 }
 
 fn parse_test_fn_in_snippet(line: &str, saw_test_attr: bool) -> Option<String> {
@@ -305,11 +341,7 @@ fn parse_test_fn_in_snippet(line: &str, saw_test_attr: bool) -> Option<String> {
         return None;
     }
     let name = &rest[..name_len];
-    if saw_test_attr || name.starts_with("test_") || line.contains("test ") {
-        Some(name.to_owned())
-    } else {
-        None
-    }
+    (saw_test_attr || name.starts_with("test_") || line.contains("test ")).then(|| name.to_owned())
 }
 
 fn short_test_name(raw: &str) -> String {
@@ -318,106 +350,4 @@ fn short_test_name(raw: &str) -> String {
         .unwrap_or(raw)
         .trim_matches(|c: char| matches!(c, '\'' | '"' | ',' | ')'))
         .to_owned()
-}
-
-fn extract_touched_crates(text: &str) -> Vec<String> {
-    let mut crates = BTreeSet::new();
-    let mut search = text;
-    while let Some(idx) = search.find("crates/") {
-        let after = &search[idx + "crates/".len()..];
-        let name_len = after
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
-            .count();
-        if name_len > 0 {
-            crates.insert(after[..name_len].to_owned());
-        }
-        search = &after[name_len..];
-    }
-    crates.into_iter().collect()
-}
-
-fn detect_unsafe_ffi(text: &str) -> bool {
-    const MARKERS: [&str; 13] = [
-        "unsafe {",
-        "unsafe fn",
-        "unsafe impl",
-        "unsafe ffi",
-        "extern \"c\"",
-        "extern \"system\"",
-        "windows_sys",
-        "windows-sys",
-        "windows::win32",
-        "libc::",
-        "filerenameinfoex",
-        "setfileinformationbyhandle",
-        "createfilew",
-    ];
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('-') && !trimmed.starts_with("---") && !trimmed.starts_with("- ") {
-            continue;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("no unsafe")
-            || lower.contains("zero unsafe")
-            || lower.contains("forbid(unsafe_code)")
-        {
-            continue;
-        }
-        if MARKERS.iter().any(|m| lower.contains(m)) {
-            return true;
-        }
-    }
-    false
-}
-
-fn detect_windows_requirement(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    const MARKERS: [&str; 12] = [
-        "_windows.rs",
-        "cfg(windows)",
-        "target_os = \"windows\"",
-        "windows_sys",
-        "windows-sys",
-        "win32",
-        "ntfs",
-        "winvm",
-        "windows 11",
-        "windows-msvc",
-        "filerenameinfo",
-        "error_sharing_violation",
-    ];
-    MARKERS.iter().any(|m| lower.contains(m))
-}
-
-fn detect_breaking_api_change(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("breaking change:") || lower.contains("breaking api change: true") {
-        return true;
-    }
-    let explicit_safe = lower.contains("no public api")
-        || lower.contains("no breaking")
-        || lower.contains("zero breaking")
-        || lower.contains("unchanged public")
-        || lower.contains("public signatures unchanged");
-    if explicit_safe {
-        return false;
-    }
-    for line in text.lines() {
-        if let Some(removed) = line.strip_prefix('-')
-            && !removed.starts_with('-')
-        {
-            let r = removed.trim_start();
-            if r.starts_with("pub fn ")
-                || r.starts_with("pub struct ")
-                || r.starts_with("pub enum ")
-                || r.starts_with("pub trait ")
-                || r.starts_with("pub type ")
-            {
-                return true;
-            }
-        }
-    }
-    false
 }

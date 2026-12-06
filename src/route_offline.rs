@@ -211,30 +211,72 @@ pub fn detect_deterministic_risk_flags(
     flags
 }
 
-/// Apply fail-closed upward-only tier floor clamping using `roles.json` and active risk flags.
-///
-/// Never downgrades an already-high role or safety domain.
+/// Context parameters for fail-closed upward-only tier floor clamping.
+pub struct ClampContext<'a> {
+    pub role: Option<&'a str>,
+    pub requested_tier: Option<Tier>,
+    pub context: Option<&'a str>,
+    pub brief: &'a str,
+    pub risk_flags: &'a BTreeSet<String>,
+}
+
+/// Apply fail-closed upward-only tier floor clamping using `roles.json`, conditional `when`
+/// pool entries, and active risk flags.
 pub fn clamp_tier_upward(
     roles: &RolesCatalog,
-    role: Option<&str>,
-    requested_tier: Option<Tier>,
-    risk_flags: &BTreeSet<String>,
-) -> (Tier, bool) {
-    let raw_role = role.map(|r| r.trim().to_ascii_lowercase());
-    let canonical_role = raw_role.as_deref().map(|r| {
-        roles
-            .aliases
-            .get(r)
-            .map(|target| target.to_ascii_lowercase())
-            .unwrap_or_else(|| r.to_owned())
+    ctx: &ClampContext<'_>,
+) -> Result<(Tier, bool), String> {
+    roles.validate()?;
+    let has_safety_floor = ctx.risk_flags.iter().any(|flag| {
+        matches!(
+            flag.as_str(),
+            "security"
+                | "data-safety"
+                | "windows"
+                | "navo-fs"
+                | "unsafe-ffi"
+                | "elevated_safety_risk"
+                | "requires_winvm"
+                | "safety_unverified"
+        )
     });
+
+    if !roles.is_loaded() {
+        let base = ctx.requested_tier.unwrap_or(Tier::High);
+        return Ok((base.max(Tier::High), true));
+    }
+
+    let raw_role = ctx
+        .role
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| !r.is_empty());
+    let canonical_role = match raw_role.as_deref() {
+        Some(r) => {
+            let resolved = roles
+                .aliases
+                .get(r)
+                .map(|target| target.to_ascii_lowercase())
+                .unwrap_or_else(|| r.to_owned());
+            if !roles.roles.contains_key(&resolved) {
+                return Err(format!("unknown role or alias {r:?} in roles.json"));
+            }
+            Some(resolved)
+        }
+        None => None,
+    };
 
     let role_entry = canonical_role
         .as_deref()
         .and_then(|name| roles.roles.get(name));
 
     let role_default = role_entry
-        .and_then(|entry| entry.pool.first())
+        .and_then(|entry| {
+            entry
+                .pool
+                .iter()
+                .find(|p| p.when.is_none())
+                .or_else(|| entry.pool.first())
+        })
         .and_then(|p| Tier::parse_str(&p.effort))
         .unwrap_or(Tier::Medium);
 
@@ -249,34 +291,70 @@ pub fn clamp_tier_upward(
         .unwrap_or(role_default);
 
     let mut floor = role_default.max(role_min_effort);
+    let mut conditional_matched = false;
+    if let Some(entry) = role_entry {
+        for pool_entry in &entry.pool {
+            if let Some(when_clause) = pool_entry.when.as_deref()
+                && matches_when_clause(
+                    when_clause,
+                    raw_role.as_deref(),
+                    ctx.context,
+                    ctx.brief,
+                    has_safety_floor,
+                )
+                && let Some(tier) = Tier::parse_str(&pool_entry.effort)
+            {
+                floor = floor.max(tier);
+                conditional_matched = true;
+            }
+        }
+    }
+
     let is_elevated_role = matches!(
         raw_role.as_deref(),
         Some("architect" | "reviewer-cross" | "reviewer-senior" | "security")
     ) || matches!(canonical_role.as_deref(), Some("architect"));
-    if is_elevated_role {
+    if is_elevated_role || has_safety_floor {
         floor = floor.max(Tier::High);
     }
 
-    let has_safety_floor = risk_flags.iter().any(|flag| {
-        matches!(
-            flag.as_str(),
-            "security"
-                | "data-safety"
-                | "windows"
-                | "navo-fs"
-                | "unsafe-ffi"
-                | "elevated_safety_risk"
-                | "requires_winvm"
-        )
-    });
-    if has_safety_floor {
-        floor = floor.max(Tier::High);
-    }
-
-    let base = requested_tier.unwrap_or(role_default);
+    let base = ctx.requested_tier.unwrap_or(role_default);
     let clamped = base.max(floor);
-    let floor_applied = clamped > base || has_safety_floor || is_elevated_role;
-    (clamped, floor_applied)
+    let floor_applied =
+        clamped > base || has_safety_floor || is_elevated_role || conditional_matched;
+    Ok((clamped, floor_applied))
+}
+
+fn matches_when_clause(
+    when_clause: &str,
+    raw_role: Option<&str>,
+    explicit_context: Option<&str>,
+    brief: &str,
+    has_safety_floor: bool,
+) -> bool {
+    let clause = when_clause.trim().to_ascii_lowercase();
+    if clause.is_empty() {
+        return false;
+    }
+    if let Some(ctx) = explicit_context
+        && ctx.trim().eq_ignore_ascii_case(&clause)
+    {
+        return true;
+    }
+    let brief_lower = brief.to_ascii_lowercase();
+    match clause.as_str() {
+        "cross" => {
+            has_safety_floor
+                || matches!(raw_role, Some("reviewer-cross" | "reviewer-senior"))
+                || brief_lower.contains("cross-model")
+        }
+        "plan" => {
+            brief_lower.contains("pre-build plan")
+                || brief_lower.contains("plan check")
+                || brief_lower.contains("plan review")
+        }
+        _ => false,
+    }
 }
 
 /// Select the spawn-time MCP profile (`minimal`, `windows-vm`, `browser`, or `research`).
