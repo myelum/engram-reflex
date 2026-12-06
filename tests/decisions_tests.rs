@@ -1,0 +1,886 @@
+#![forbid(unsafe_code)]
+//! Comprehensive offline unit + local loopback HTTP mock server integration tests.
+
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use engram_reflex::secret::{load_api_key_with_env, parse_env_file};
+use engram_reflex::{
+    Client, Config, DecisionRequest, Provider, Question, RerankResult, SecretString,
+    WorkflowOptions, check_ui, rerank_engram, review_risk, triage_memory,
+};
+
+const SAMPLE_PNG_B64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+#[derive(Debug, Clone)]
+struct CapturedRequest {
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+struct MockReply {
+    status: u16,
+    body: String,
+    delay: Duration,
+}
+
+impl MockReply {
+    fn ok_json(val: Value) -> Self {
+        Self {
+            status: 200,
+            body: val.to_string(),
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn status_json(status: u16, val: Value) -> Self {
+        Self {
+            status,
+            body: val.to_string(),
+            delay: Duration::ZERO,
+        }
+    }
+}
+
+struct MockServer {
+    addr: SocketAddr,
+    captured: Arc<Mutex<Vec<CapturedRequest>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockServer {
+    fn start<F>(expected_requests: usize, handler: F) -> Self
+    where
+        F: Fn(&CapturedRequest) -> MockReply + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let handle = thread::spawn(move || {
+            for _ in 0..expected_requests {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let req = read_http_request(&mut stream);
+                captured_clone.lock().expect("lock").push(req.clone());
+                let reply = handler(&req);
+                if !reply.delay.is_zero() {
+                    thread::sleep(reply.delay);
+                }
+                let reason = match reply.status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    500 => "Internal Server Error",
+                    _ => "Error",
+                };
+                let raw = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.status,
+                    reason,
+                    reply.body.len(),
+                    reply.body
+                );
+                let _ = stream.write_all(raw.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        Self {
+            addr,
+            captured,
+            handle: Some(handle),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{}", self.addr, path)
+    }
+
+    fn captured(&self) -> Vec<CapturedRequest> {
+        self.captured.lock().expect("lock").clone()
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> CapturedRequest {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+
+    loop {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            header_end = Some(pos + 4);
+            let head = String::from_utf8_lossy(&buf[..pos]);
+            for line in head.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        if let Some(end) = header_end
+            && buf.len() >= end + content_length
+        {
+            break;
+        }
+    }
+
+    let end = header_end.unwrap_or(buf.len());
+    let head = String::from_utf8_lossy(&buf[..end]);
+    let mut lines = head.lines();
+    let request_line = lines.next().unwrap_or("");
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .to_owned();
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let body_bytes = if end <= buf.len() {
+        &buf[end..buf.len().min(end + content_length)]
+    } else {
+        &[]
+    };
+    CapturedRequest {
+        path,
+        headers,
+        body: String::from_utf8_lossy(body_bytes).into_owned(),
+    }
+}
+
+fn sample_boot_packet() -> Value {
+    json!({
+        "v": 1,
+        "ok": true,
+        "data": {
+            "snapshot": "abc123",
+            "asOf": "2026-12-06T08:00:00Z",
+            "hot": [
+                {
+                    "id": "INV-pinned",
+                    "kind": "invariant",
+                    "pinned": true,
+                    "heat": 1000,
+                    "text": "Always run cargo fmt, clippy, nextest, deny."
+                },
+                {
+                    "id": "INV-wal",
+                    "kind": "invariant",
+                    "heat": 950,
+                    "text": "Writable SQLite closes must keep WAL sidecars with SidecarKeeper."
+                },
+                {
+                    "id": "DEC-web-1",
+                    "kind": "decision",
+                    "heat": 850,
+                    "title": "Keep old React sources in web/",
+                    "text": "Owner chose to keep unused React sources in web/."
+                },
+                {
+                    "id": "DEC-web-2",
+                    "kind": "decision",
+                    "heat": 840,
+                    "title": "Prototype v4 shelf-life chart",
+                    "text": "Replace half-life curves with shelf-life chart on product site."
+                },
+                {
+                    "id": "F-lease",
+                    "kind": "finding",
+                    "heat": 780,
+                    "title": "Rust lease replay edge case",
+                    "text": "Lease fencing tokens must reject stale replay after TTL expiry."
+                }
+            ],
+            "ready": [{"id": "T-1", "title": "Fix WAL locking"}],
+            "latestHandoff": {"id": "84", "summary": "Completed audits."}
+        },
+        "truncated": false
+    })
+}
+
+fn sample_png_bytes() -> Vec<u8> {
+    STANDARD.decode(SAMPLE_PNG_B64).expect("decode sample png")
+}
+
+#[test]
+fn secret_string_always_redacts_in_debug_and_display() {
+    let secret = SecretString::new("sk-or-v1-never-print-this-123456");
+    assert_eq!(format!("{secret}"), "[REDACTED]");
+    assert_eq!(format!("{secret:?}"), "[REDACTED]");
+    assert!(!format!("{secret:?}").contains("never-print"));
+}
+
+#[test]
+fn config_defaults_validation_and_anthropic_env_refusal() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg = Config::load(Some(&tmp.path().join("missing.json"))).expect("defaults");
+    assert_eq!(cfg.default_text_provider, Provider::OpenRouter);
+    assert_eq!(cfg.default_multimodal_provider, Provider::Gemini);
+    assert_eq!(cfg.timeout_ms, 5000);
+
+    let bad_provider = tmp.path().join("bad-provider.json");
+    std::fs::write(&bad_provider, r#"{"default_text_provider":"bogus"}"#).expect("write");
+    assert!(Config::load(Some(&bad_provider)).is_err());
+
+    let bad_anthropic = tmp.path().join("bad-anthropic.json");
+    std::fs::write(
+        &bad_anthropic,
+        r#"{"secrets_file":"~/.config/secrets/anthropic.env"}"#,
+    )
+    .expect("write");
+    let err = Config::load(Some(&bad_anthropic)).expect_err("must refuse anthropic.env");
+    assert!(err.contains("anthropic.env"));
+}
+
+#[test]
+fn api_key_prefers_env_over_file_and_forbids_anthropic_env() {
+    let tmp = TempDir::new().expect("tempdir");
+    let secrets = tmp.path().join("ai-keys.env");
+    std::fs::write(
+        &secrets,
+        "export OPENROUTER_API_KEY=\"or-file-secret-999\"\n\
+         GEMINI_API_KEY='gm-file-secret-888'\n\
+         ANTHROPIC_API_KEY=sk-ant-must-be-ignored\n",
+    )
+    .expect("write");
+
+    let parsed = parse_env_file(&secrets).expect("parse env file");
+    assert!(!parsed.contains_key("ANTHROPIC_API_KEY"));
+    assert_eq!(parsed.len(), 2);
+
+    let or_from_file = load_api_key_with_env(
+        Provider::OpenRouter,
+        secrets.to_str().expect("utf8"),
+        |_| None,
+    )
+    .expect("from file");
+    assert_eq!(or_from_file.expose(), "or-file-secret-999");
+
+    let gm_from_file =
+        load_api_key_with_env(Provider::Gemini, secrets.to_str().expect("utf8"), |_| None)
+            .expect("from file");
+    assert_eq!(gm_from_file.expose(), "gm-file-secret-888");
+
+    let or_from_env =
+        load_api_key_with_env(Provider::OpenRouter, secrets.to_str().expect("utf8"), |k| {
+            if k == "OPENROUTER_API_KEY" {
+                Some("or-env-secret-777".to_owned())
+            } else {
+                None
+            }
+        })
+        .expect("from env");
+    assert_eq!(or_from_env.expose(), "or-env-secret-777");
+
+    let anthropic = tmp.path().join("anthropic.env");
+    std::fs::write(&anthropic, "OPENROUTER_API_KEY=must-never-be-read\n").expect("write");
+    let err = load_api_key_with_env(
+        Provider::OpenRouter,
+        anthropic.to_str().expect("utf8"),
+        |_| None,
+    )
+    .expect_err("must refuse anthropic.env");
+    assert!(err.contains("anthropic.env"));
+}
+
+#[test]
+fn openrouter_schema_criteria_normalization_and_noul_confidence_synthesis() {
+    let server = MockServer::start(1, |_req| {
+        MockReply::ok_json(json!({
+            "model": "perplexity/pplx-decider-v1.3-20261112",
+            "answers": {
+                "urgent": { "type": "noul", "noul": 0.92 },
+                "team": {
+                    "type": "choice",
+                    "choice": "infra",
+                    "probabilities": { "infra": 0.9, "billing": 0.1 },
+                    "confidence": 0.8
+                },
+                "sev": {
+                    "type": "score",
+                    "score": 1.85,
+                    "legend": { "0": "low", "1": "med", "2": "high" },
+                    "probabilities": { "0": 0.05, "1": 0.05, "2": 0.9 },
+                    "confidence": 0.85
+                }
+            },
+            "usage": { "input_tokens": 111, "cost": 0 }
+        }))
+    });
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
+        .with_api_key(
+            Provider::OpenRouter,
+            SecretString::new("or-test-key-123456"),
+        );
+
+    // Verify legacy `options` and `levels` normalize into canonical `criteria`
+    let raw_questions: BTreeMap<String, Question> = serde_json::from_value(json!({
+        "urgent": { "type": "noul", "instructions": "Urgent?" },
+        "team": { "type": "choice", "instructions": "Team?", "options": ["infra", "billing"] },
+        "sev": { "type": "score", "instructions": "Severity?", "levels": ["low", "med", "high"] }
+    }))
+    .expect("deserialize questions");
+
+    let req = DecisionRequest {
+        text: "503 outage".to_owned(),
+        questions: raw_questions,
+        ..Default::default()
+    };
+
+    let out = client.decide(&req);
+    assert!(out.ok);
+    assert_eq!(out.provider, Provider::OpenRouter);
+    assert_eq!(out.model, "perplexity/pplx-decider-v1.3-20261112");
+    assert_eq!(out.cost_usd, Some(0.0));
+    assert_eq!(out.input_tokens, Some(111));
+
+    let urgent = &out.answers["urgent"];
+    assert_eq!(urgent.as_bool(), Some(true));
+    assert!((urgent.confidence - 0.92).abs() < 1e-6);
+    assert!((urgent.probabilities["false"] - 0.08).abs() < 1e-6);
+    assert_eq!(out.answers["team"].as_str(), Some("infra"));
+    assert!((out.answers["sev"].as_score().expect("score") - 1.85).abs() < 1e-6);
+    assert_eq!(
+        out.answers["sev"].legend.as_ref().expect("legend")["2"],
+        "high"
+    );
+
+    let captured = server.captured();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].path, "/openrouter");
+    assert_eq!(
+        captured[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer or-test-key-123456")
+    );
+    let sent: Value = serde_json::from_str(&captured[0].body).expect("json body");
+    assert_eq!(sent["state"], "503 outage");
+    assert_eq!(
+        sent["questions"]["team"]["criteria"],
+        json!({ "infra": "", "billing": "" })
+    );
+    assert_eq!(
+        sent["questions"]["sev"]["criteria"],
+        json!(["low", "med", "high"])
+    );
+}
+
+#[test]
+fn gemini_multimodal_routing_usage_and_block_reason() {
+    let server = MockServer::start(2, |req| {
+        let payload: Value = serde_json::from_str(&req.body).expect("json");
+        if payload["input"].is_array() {
+            MockReply::ok_json(json!({
+                "answers": {
+                    "blank": { "type": "noul", "noul": 0.04, "confidence": 0.96 }
+                },
+                "usage": { "total_input_tokens": 320 }
+            }))
+        } else {
+            MockReply::ok_json(json!({
+                "prompt_feedback": {
+                    "block_reason": "SAFETY",
+                    "block_reason_message": "policy"
+                }
+            }))
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let img_path = tmp.path().join("shot.png");
+    std::fs::write(&img_path, sample_png_bytes()).expect("write png");
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
+        .with_api_key(Provider::Gemini, SecretString::new("gm-test-key-123456"));
+
+    let mut q = BTreeMap::new();
+    q.insert("blank".to_owned(), Question::noul("Is it blank?"));
+    let req = DecisionRequest {
+        text: "Check screenshot".to_owned(),
+        media_paths: vec![img_path],
+        questions: q,
+        ..Default::default()
+    };
+
+    let out = client.decide(&req);
+    assert!(out.ok);
+    assert_eq!(out.provider, Provider::Gemini);
+    assert_eq!(out.model, "gemini-decision-1");
+    assert_eq!(out.input_tokens, Some(320));
+    assert_eq!(out.answers["blank"].as_bool(), Some(false));
+    assert!((out.answers["blank"].confidence - 0.96).abs() < 1e-6);
+
+    let mut q2 = BTreeMap::new();
+    q2.insert("q".to_owned(), Question::noul("ok?"));
+    let blocked = client.decide(&DecisionRequest {
+        text: "test".to_owned(),
+        provider: Some(Provider::Gemini),
+        questions: q2,
+        ..Default::default()
+    });
+    assert!(!blocked.ok);
+    assert!(blocked.error.as_deref().unwrap_or("").contains("SAFETY"));
+
+    let captured = server.captured();
+    assert_eq!(captured[0].path, "/gemini");
+    assert_eq!(
+        captured[0]
+            .headers
+            .get("x-goog-api-key")
+            .map(String::as_str),
+        Some("gm-test-key-123456")
+    );
+    let sent: Value = serde_json::from_str(&captured[0].body).expect("json");
+    assert_eq!(
+        sent["input"][0],
+        json!({ "type": "text", "text": "Check screenshot" })
+    );
+    assert_eq!(sent["input"][1]["type"], "image");
+    assert_eq!(sent["input"][1]["mime_type"], "image/png");
+}
+
+#[test]
+fn secret_redaction_in_http_error_responses() {
+    let secret = "sk-or-v1-supersecretkeyvalue12345";
+    let secret_clone = secret.to_owned();
+    let server = MockServer::start(1, move |_req| {
+        MockReply::status_json(
+            401,
+            json!({ "error": { "message": format!("invalid bearer {secret_clone}") } }),
+        )
+    });
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new(secret));
+
+    let mut q = BTreeMap::new();
+    q.insert("q1".to_owned(), Question::noul("Yes or no?"));
+    let res = client.decide(&DecisionRequest {
+        text: "hello".to_owned(),
+        questions: q,
+        ..Default::default()
+    });
+
+    assert!(!res.ok);
+    let err = res.error.as_deref().unwrap_or("");
+    assert!(!err.contains(secret));
+    assert!(err.contains("[REDACTED]"));
+}
+
+#[test]
+fn rerank_engram_preserves_pinned_ranks_in_single_batch_and_filters() {
+    let server = MockServer::start(1, |req| {
+        let payload: Value = serde_json::from_str(&req.body).expect("json");
+        let q_keys: Vec<&str> = payload["questions"]
+            .as_object()
+            .expect("questions")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(q_keys, vec!["m_0", "m_1", "m_2", "m_3"]);
+        MockReply::ok_json(json!({
+            "model": "test-free",
+            "answers": {
+                "m_0": { "type": "score", "score": 2.9, "probabilities": { "3": 0.9, "2": 0.1 }, "confidence": 0.9 },
+                "m_1": { "type": "score", "score": 0.1, "probabilities": { "0": 0.9, "1": 0.1 }, "confidence": 0.9 },
+                "m_2": { "type": "score", "score": 0.2, "probabilities": { "0": 0.8, "1": 0.2 }, "confidence": 0.8 },
+                "m_3": { "type": "score", "score": 2.4, "probabilities": { "2": 0.6, "3": 0.4 }, "confidence": 0.6 }
+            },
+            "usage": { "input_tokens": 200, "cost": 0 }
+        }))
+    });
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
+        .with_api_key(
+            Provider::OpenRouter,
+            SecretString::new("or-test-key-123456"),
+        );
+
+    let boot = sample_boot_packet();
+    let res = rerank_engram(
+        &client,
+        &boot,
+        "Fix SQLite WAL locking and Rust lease replay",
+        10,
+        1.0,
+        &WorkflowOptions::default(),
+    )
+    .expect("rerank");
+
+    assert_eq!(server.captured().len(), 1);
+    let RerankResult::Filtered { ok, packet, stats } = res else {
+        panic!("expected filtered result");
+    };
+    assert!(ok);
+    assert!(!stats.fallback_used);
+    assert_eq!(stats.pinned, 1);
+    assert_eq!(stats.kept, 3);
+    assert_eq!(stats.dropped, 2);
+    assert!(stats.est_tokens_saved > 0);
+
+    let kept_ids: Vec<&str> = packet["data"]["hot"]
+        .as_array()
+        .expect("hot")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(kept_ids, vec!["INV-pinned", "INV-wal", "F-lease"]);
+    assert_eq!(packet["data"]["ready"], boot["data"]["ready"]);
+    assert_eq!(
+        packet["data"]["latestHandoff"],
+        boot["data"]["latestHandoff"]
+    );
+}
+
+#[test]
+fn rerank_engram_fails_open_on_real_http_timeout() {
+    let server = MockServer::start(1, |_req| MockReply {
+        status: 200,
+        body: "{}".to_owned(),
+        delay: Duration::from_millis(400),
+    });
+
+    let cfg = Config {
+        timeout_ms: 100,
+        ..Config::default()
+    };
+    let client = Client::new(cfg)
+        .expect("client")
+        .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
+        .with_api_key(
+            Provider::OpenRouter,
+            SecretString::new("or-test-key-123456"),
+        );
+
+    let boot = sample_boot_packet();
+    let res = rerank_engram(
+        &client,
+        &boot,
+        "Fix SQLite WAL locking",
+        10,
+        1.0,
+        &WorkflowOptions::default(),
+    )
+    .expect("rerank fail-open");
+
+    let RerankResult::Filtered { ok, packet, stats } = res else {
+        panic!("expected filtered fallback");
+    };
+    assert!(ok);
+    assert!(stats.fallback_used);
+    assert_eq!(stats.dropped, 0);
+    assert_eq!(packet, boot);
+    assert!(stats.error.as_deref().unwrap_or("").contains("timed out"));
+}
+
+#[test]
+fn rerank_engram_dry_run_makes_zero_http_calls() {
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(
+            "http://127.0.0.1:1/unreachable",
+            "http://127.0.0.1:1/unreachable",
+        );
+
+    let res = rerank_engram(
+        &client,
+        &sample_boot_packet(),
+        "Fix WAL",
+        10,
+        1.0,
+        &WorkflowOptions {
+            dry_run: true,
+            ..WorkflowOptions::default()
+        },
+    )
+    .expect("dry run");
+
+    let RerankResult::DryRun {
+        ok, dry_run, stats, ..
+    } = res
+    else {
+        panic!("expected dry run");
+    };
+    assert!(ok);
+    assert!(dry_run);
+    assert_eq!(stats.question_count, 4);
+}
+
+#[test]
+fn triage_review_and_check_ui_workflows() {
+    let server = MockServer::start(3, |req| {
+        let payload: Value = serde_json::from_str(&req.body).expect("json");
+        let q = payload["questions"].as_object().expect("questions");
+        let ans = if q.contains_key("worth_remembering") {
+            json!({
+                "worth_remembering": { "type": "noul", "noul": 0.95 },
+                "kind": { "type": "choice", "choice": "invariant", "probabilities": { "invariant": 0.9, "noise": 0.1 }, "confidence": 0.9 },
+                "secret_risk": { "type": "noul", "noul": 0.02 }
+            })
+        } else if q.contains_key("risk_level") {
+            json!({
+                "risk_level": { "type": "score", "score": 2.4, "probabilities": { "2": 0.6, "3": 0.4 }, "confidence": 0.6 },
+                "touches_security_or_data_safety": { "type": "noul", "noul": 0.88 },
+                "review_tier": { "type": "choice", "choice": "deep_cross_model", "probabilities": { "deep_cross_model": 0.85, "fast": 0.15 }, "confidence": 0.85 }
+            })
+        } else {
+            json!({
+                "blank_or_crashed": { "type": "noul", "noul": 0.02, "confidence": 0.98 },
+                "clipped_or_overlapping_text": { "type": "noul", "noul": 0.87, "confidence": 0.87 },
+                "broken_layout_or_theme": { "type": "noul", "noul": 0.05, "confidence": 0.95 },
+                "has_header": { "type": "noul", "noul": 0.94, "confidence": 0.94 }
+            })
+        };
+        MockReply::ok_json(json!({ "answers": ans, "usage": { "input_tokens": 50, "cost": 0 } }))
+    });
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
+        .with_api_key(
+            Provider::OpenRouter,
+            SecretString::new("or-test-key-123456"),
+        )
+        .with_api_key(Provider::Gemini, SecretString::new("gm-test-key-123456"));
+
+    let tri = triage_memory(
+        &client,
+        "SidecarKeeper invariant",
+        &WorkflowOptions::default(),
+    )
+    .expect("triage");
+    assert!(tri.ok);
+    assert_eq!(tri.answers["worth_remembering"].as_bool(), Some(true));
+    assert_eq!(tri.answers["kind"].as_str(), Some("invariant"));
+    assert_eq!(tri.answers["secret_risk"].as_bool(), Some(false));
+
+    let rev = review_risk(
+        &client,
+        "ALTER TABLE ledger ADD COLUMN x",
+        &WorkflowOptions::default(),
+    )
+    .expect("review");
+    assert!(rev.response.ok);
+    assert!(!rev.truncated);
+    assert_eq!(
+        rev.response.answers["review_tier"].as_str(),
+        Some("deep_cross_model")
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let img = tmp.path().join("ui.png");
+    std::fs::write(&img, sample_png_bytes()).expect("write png");
+    let mut custom = BTreeMap::new();
+    custom.insert("has_header".to_owned(), "Is a header visible?".to_owned());
+    let ui = check_ui(&client, &img, Some(&custom), &WorkflowOptions::default()).expect("check_ui");
+    assert_eq!(ui.response.provider, Provider::Gemini);
+    assert!(!ui.passed);
+    assert_eq!(ui.defects_detected, vec!["clipped_or_overlapping_text"]);
+    assert_eq!(ui.response.answers["has_header"].as_bool(), Some(true));
+}
+
+#[test]
+fn decide_binary_dry_run_and_bad_config_refusal() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_decide"));
+    let tmp = TempDir::new().expect("tempdir");
+
+    let boot_path = tmp.path().join("boot.json");
+    std::fs::write(&boot_path, sample_boot_packet().to_string()).expect("write boot");
+
+    let output = std::process::Command::new(&bin)
+        .args([
+            "--compact",
+            "rerank-engram",
+            "--boot-json",
+            boot_path.to_str().expect("utf8"),
+            "--task",
+            "Fix SQLite WAL",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run decide");
+    assert!(output.status.success());
+    let parsed: Value = serde_json::from_slice(&output.stdout).expect("parse stdout");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["dry_run"], true);
+    assert_eq!(parsed["stats"]["question_count"], 4);
+
+    let bad_cfg = tmp.path().join("bad.json");
+    std::fs::write(&bad_cfg, r#"{"secrets_file":"/tmp/anthropic.env"}"#).expect("write");
+    let bad_out = std::process::Command::new(&bin)
+        .args([
+            "--config",
+            bad_cfg.to_str().expect("utf8"),
+            "rerank-engram",
+            "--boot-json",
+            boot_path.to_str().expect("utf8"),
+            "--task",
+            "Fix SQLite WAL",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run decide bad config");
+    assert!(!bad_out.status.success());
+    let bad_json: Value = serde_json::from_slice(&bad_out.stdout).expect("parse err json");
+    assert_eq!(bad_json["ok"], false);
+    assert!(
+        bad_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("anthropic.env")
+    );
+}
+
+#[test]
+fn rerank_incomplete_answer_fails_open_and_empty_candidates_skips_http() {
+    let server = MockServer::start(1, |_req| {
+        MockReply::ok_json(json!({
+            "model": "test-free",
+            "answers": {
+                "m_0": { "type": "score", "score": 2.9, "probabilities": { "3": 0.9 }, "confidence": 0.9 }
+            },
+            "usage": { "input_tokens": 100, "cost": 0 }
+        }))
+    });
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
+        .with_api_key(
+            Provider::OpenRouter,
+            SecretString::new("or-test-key-123456"),
+        );
+
+    let boot = sample_boot_packet();
+    let incomplete = rerank_engram(
+        &client,
+        &boot,
+        "Fix WAL",
+        10,
+        1.0,
+        &WorkflowOptions::default(),
+    )
+    .expect("incomplete fallback");
+    let RerankResult::Filtered { ok, packet, stats } = incomplete else {
+        panic!("expected filtered");
+    };
+    assert!(ok);
+    assert!(stats.fallback_used);
+    assert_eq!(packet, boot);
+    assert!(
+        stats
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("missing answer m_1")
+    );
+
+    let pinned_only = json!({
+        "v": 1,
+        "ok": true,
+        "data": {
+            "hot": [{ "id": "INV-1", "kind": "invariant", "pinned": true, "text": "keep" }]
+        }
+    });
+    let empty_res = rerank_engram(
+        &client,
+        &pinned_only,
+        "Fix WAL",
+        10,
+        1.0,
+        &WorkflowOptions::default(),
+    )
+    .expect("empty candidates");
+    let RerankResult::Filtered { stats, .. } = empty_res else {
+        panic!("expected filtered");
+    };
+    assert!(!stats.fallback_used);
+    assert_eq!(stats.candidates, 0);
+    assert_eq!(stats.pinned, 1);
+    assert_eq!(server.captured().len(), 1);
+}
+
+#[test]
+fn review_risk_truncates_oversized_diffs_and_media_rejects_invalid_files() {
+    let server = MockServer::start(1, |req| {
+        let payload: Value = serde_json::from_str(&req.body).expect("json");
+        assert_eq!(
+            payload["state"].as_str().expect("state").chars().count(),
+            64_000
+        );
+        MockReply::ok_json(json!({
+            "answers": {
+                "risk_level": { "type": "score", "score": 1.0, "probabilities": { "1": 1.0 }, "confidence": 1.0 },
+                "touches_security_or_data_safety": { "type": "noul", "noul": 0.1 },
+                "review_tier": { "type": "choice", "choice": "fast", "probabilities": { "fast": 1.0 }, "confidence": 1.0 }
+            },
+            "usage": { "input_tokens": 900, "cost": 0 }
+        }))
+    });
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(server.url("/openrouter"), server.url("/gemini"))
+        .with_api_key(
+            Provider::OpenRouter,
+            SecretString::new("or-test-key-123456"),
+        );
+
+    let big_diff = "a".repeat(70_000);
+    let rev = review_risk(&client, &big_diff, &WorkflowOptions::default()).expect("review");
+    assert!(rev.response.ok);
+    assert!(rev.truncated);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let empty_png = tmp.path().join("empty.png");
+    std::fs::write(&empty_png, b"").expect("write");
+    assert!(engram_reflex::build_media_block(&empty_png).is_err());
+
+    let unknown_ext = tmp.path().join("blob.bin");
+    std::fs::write(&unknown_ext, b"abc").expect("write");
+    assert!(engram_reflex::build_media_block(&unknown_ext).is_err());
+}
