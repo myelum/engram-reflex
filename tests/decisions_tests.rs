@@ -14,10 +14,12 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use engram_reflex::secret::{load_api_key_with_env, parse_env_file};
+use engram_reflex::secret::{expand_tilde_with_env, load_api_key_with_env, parse_env_file};
 use engram_reflex::{
-    Client, Config, DecisionRequest, Provider, Question, RerankResult, SecretString,
-    WorkflowOptions, check_ui, rerank_engram, review_risk, triage_memory,
+    Client, Config, DECIDE_BASE_URL_ENV, DECIDE_OFFLINE_ENV, DecisionRequest,
+    ENGRAM_RERANK_OFFLINE_ENV, Provider, Question, RerankResult, SecretString, WorkflowOptions,
+    check_ui, find_no_egress_sentinel, rerank_engram, review_risk, triage_memory,
+    validate_base_url,
 };
 
 const SAMPLE_PNG_B64: &str =
@@ -1220,5 +1222,474 @@ fn decide_binary_non_rerank_commands_preserve_stdout_error_envelope() {
             .as_str()
             .unwrap_or("")
             .contains("--input or --repo")
+    );
+}
+
+fn assert_zero_tcp_connections(listener: &TcpListener) {
+    listener
+        .set_nonblocking(true)
+        .expect("set nonblocking listener");
+    match listener.accept() {
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok(_) => panic!("unexpected outbound HTTP connection made during zero-egress mode"),
+        Err(err) => panic!("unexpected listener accept error: {err}"),
+    }
+}
+
+#[test]
+fn secret_expand_tilde_falls_back_to_windows_userprofile() {
+    let win_profile = r"C:\Users\admin";
+    let expanded = expand_tilde_with_env("~/.config/decide/config.json", |var| match var {
+        "USERPROFILE" => Some(win_profile.to_owned()),
+        _ => None,
+    });
+    assert_eq!(
+        expanded,
+        PathBuf::from(win_profile).join(".config/decide/config.json")
+    );
+
+    let bare = expand_tilde_with_env("~", |var| match var {
+        "HOME" => Some("   ".to_owned()),
+        "USERPROFILE" => Some(win_profile.to_owned()),
+        _ => None,
+    });
+    assert_eq!(bare, PathBuf::from(win_profile));
+
+    let backslash = expand_tilde_with_env(r"~\secrets\ai-keys.env", |var| match var {
+        "USERPROFILE" => Some(win_profile.to_owned()),
+        _ => None,
+    });
+    assert_eq!(
+        backslash,
+        PathBuf::from(win_profile).join(r"secrets\ai-keys.env")
+    );
+
+    let prefers_home = expand_tilde_with_env("~/cfg.json", |var| match var {
+        "HOME" => Some("/home/admin".to_owned()),
+        "USERPROFILE" => Some(win_profile.to_owned()),
+        _ => None,
+    });
+    assert_eq!(prefers_home, PathBuf::from("/home/admin/cfg.json"));
+
+    // Verify load_api_key_with_env resolves ~/secrets via USERPROFILE when HOME is unset.
+    let tmp = TempDir::new().expect("tempdir");
+    let secrets_dir = tmp.path().join(".config/secrets");
+    std::fs::create_dir_all(&secrets_dir).expect("mkdir");
+    std::fs::write(
+        secrets_dir.join("ai-keys.env"),
+        "OPENROUTER_API_KEY=win-profile-key-42\n",
+    )
+    .expect("write env");
+
+    let profile_dir = tmp.path().to_str().expect("utf8").to_owned();
+    let loaded = load_api_key_with_env(
+        Provider::OpenRouter,
+        "~/.config/secrets/ai-keys.env",
+        move |var| match var {
+            "USERPROFILE" => Some(profile_dir.clone()),
+            _ => None,
+        },
+    )
+    .expect("load via USERPROFILE");
+    assert_eq!(loaded.expose(), "win-profile-key-42");
+}
+
+#[test]
+fn config_base_url_and_offline_env_overrides_and_validation() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg_path = tmp.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"base_url":"https://gw.corp.example/v1/decisions","offline":false}"#,
+    )
+    .expect("write config");
+
+    let loaded = Config::load_with_env(Some(&cfg_path), |_| None).expect("load config");
+    assert_eq!(
+        loaded.base_url.as_deref(),
+        Some("https://gw.corp.example/v1/decisions")
+    );
+    assert!(!loaded.offline);
+
+    let client = Client::new(loaded).expect("client from config");
+    assert_eq!(
+        client.openrouter_url(),
+        "https://gw.corp.example/v1/decisions"
+    );
+
+    // DECIDE_BASE_URL overrides config.json base_url; DECIDE_OFFLINE / ENGRAM_RERANK_OFFLINE force offline.
+    let env_overridden = Config::load_with_env(Some(&cfg_path), |var| match var {
+        v if v == DECIDE_BASE_URL_ENV => Some("http://127.0.0.1:8080/decisions".to_owned()),
+        v if v == DECIDE_OFFLINE_ENV => Some("1".to_owned()),
+        _ => None,
+    })
+    .expect("env override");
+    assert_eq!(
+        env_overridden.base_url.as_deref(),
+        Some("http://127.0.0.1:8080/decisions")
+    );
+    assert!(env_overridden.offline);
+
+    let alias_offline = Config::load_with_env(Some(&cfg_path), |var| match var {
+        v if v == ENGRAM_RERANK_OFFLINE_ENV => Some("true".to_owned()),
+        _ => None,
+    })
+    .expect("alias offline");
+    assert!(alias_offline.offline);
+
+    assert!(validate_base_url("ftp://bad.example/v1").is_err());
+    assert!(validate_base_url("   ").is_err());
+    assert!(validate_base_url("https://").is_err());
+    assert!(
+        Config::load_with_env(Some(&cfg_path), |var| {
+            (var == DECIDE_BASE_URL_ENV).then(|| "file:///etc/passwd".to_owned())
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn find_no_egress_sentinel_walks_to_git_root_and_respects_boundaries() {
+    let tmp = TempDir::new().expect("tempdir");
+    let outer = tmp.path().join("outer");
+    let nested = outer.join("crates/sub");
+    std::fs::create_dir_all(outer.join(".git")).expect("outer .git");
+    std::fs::create_dir_all(outer.join(".engram")).expect("outer .engram");
+    std::fs::write(outer.join(".engram/no-egress"), "").expect("sentinel");
+    std::fs::create_dir_all(&nested).expect("nested");
+
+    let found = find_no_egress_sentinel(&nested).expect("must find ancestor sentinel");
+    assert!(found.ends_with(".engram/no-egress"));
+
+    // Separate child git repo without its own sentinel must stop at its own .git root.
+    let child_repo = outer.join("independent-repo");
+    let child_sub = child_repo.join("src");
+    std::fs::create_dir_all(child_repo.join(".git")).expect("child .git");
+    std::fs::create_dir_all(&child_sub).expect("child src");
+    assert!(find_no_egress_sentinel(&child_sub).is_none());
+}
+
+#[test]
+fn offline_client_makes_zero_http_calls_and_preserves_fail_closed_envelope() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let addr = listener.local_addr().expect("addr");
+    let endpoint = format!("http://{addr}/decisions");
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(&endpoint, &endpoint)
+        .with_api_key(Provider::OpenRouter, SecretString::new("or-secret-key-999"))
+        .with_offline_reason("offline mode enabled via test");
+
+    let boot = sample_boot_packet();
+    let res = rerank_engram(
+        &client,
+        &boot,
+        "Fix WAL locking",
+        10,
+        1.0,
+        &WorkflowOptions::default(),
+    )
+    .expect("offline rerank pass-through");
+
+    let RerankResult::Filtered { ok, packet, stats } = res else {
+        panic!("expected filtered pass-through");
+    };
+    assert!(ok);
+    assert_eq!(packet, boot);
+    assert!(stats.fallback_used);
+    assert!(stats.offline);
+    assert_eq!(stats.dropped, 0);
+    assert_eq!(stats.kept, stats.total_hot);
+    assert!(
+        stats
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("offline mode")
+    );
+
+    // Fail-closed envelope invariants still hold in offline mode.
+    let bad_env = json!({ "v": 2, "ok": true, "data": { "hot": [] } });
+    assert!(
+        rerank_engram(
+            &client,
+            &bad_env,
+            "Fix WAL",
+            5,
+            1.0,
+            &WorkflowOptions::default()
+        )
+        .is_err()
+    );
+
+    // Direct Client::decide also refuses outbound HTTP cleanly.
+    let mut q = BTreeMap::new();
+    q.insert("safe".to_owned(), Question::noul("Safe?"));
+    let dec = client.decide(&DecisionRequest {
+        text: "proprietary code".to_owned(),
+        questions: q,
+        ..Default::default()
+    });
+    assert!(!dec.ok);
+    assert!(dec.offline);
+    assert!(dec.error.as_deref().unwrap_or("").contains("offline mode"));
+
+    assert_zero_tcp_connections(&listener);
+}
+
+#[test]
+fn decide_binary_offline_flag_and_env_block_egress() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_decide"));
+    let tmp = TempDir::new().expect("tempdir");
+    let boot = sample_boot_packet();
+    let boot_path = tmp.path().join("boot.json");
+    std::fs::write(&boot_path, boot.to_string()).expect("write boot");
+    let empty_cfg = tmp.path().join("empty.json");
+    std::fs::write(&empty_cfg, "{}").expect("write empty cfg");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let gw_url = format!(
+        "http://{}/v1/decisions",
+        listener.local_addr().expect("addr")
+    );
+
+    let cfg_str = empty_cfg.to_str().expect("utf8");
+    let boot_str = boot_path.to_str().expect("utf8");
+
+    // 1. --offline flag with API key and DECIDE_BASE_URL set -> zero HTTP calls.
+    let flag_out = std::process::Command::new(&bin)
+        .env("OPENROUTER_API_KEY", "or-live-key-should-not-be-used")
+        .env(DECIDE_BASE_URL_ENV, &gw_url)
+        .env_remove(DECIDE_OFFLINE_ENV)
+        .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
+        .current_dir(tmp.path())
+        .args([
+            "--compact",
+            "--config",
+            cfg_str,
+            "--offline",
+            "rerank-engram",
+            "--boot-json",
+            boot_str,
+            "--task",
+            "Fix WAL",
+        ])
+        .output()
+        .expect("run decide --offline");
+    assert!(flag_out.status.success());
+    let flag_json: Value = serde_json::from_slice(&flag_out.stdout).expect("parse flag json");
+    assert_eq!(flag_json["ok"], true);
+    assert_eq!(flag_json["packet"], boot);
+    assert_eq!(flag_json["stats"]["fallback_used"], true);
+    assert_eq!(flag_json["stats"]["offline"], true);
+
+    // 2. DECIDE_OFFLINE=1 and ENGRAM_RERANK_OFFLINE=1 envs -> zero HTTP calls.
+    for env_key in [DECIDE_OFFLINE_ENV, ENGRAM_RERANK_OFFLINE_ENV] {
+        let env_out = std::process::Command::new(&bin)
+            .env("OPENROUTER_API_KEY", "or-live-key-should-not-be-used")
+            .env(DECIDE_BASE_URL_ENV, &gw_url)
+            .env_remove(DECIDE_OFFLINE_ENV)
+            .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
+            .env(env_key, "1")
+            .current_dir(tmp.path())
+            .args([
+                "--compact",
+                "--config",
+                cfg_str,
+                "rerank-engram",
+                "--boot-json",
+                boot_str,
+                "--task",
+                "Fix WAL",
+            ])
+            .output()
+            .expect("run decide offline env");
+        assert!(env_out.status.success());
+        let env_json: Value = serde_json::from_slice(&env_out.stdout).expect("parse env json");
+        assert_eq!(env_json["stats"]["fallback_used"], true);
+        assert_eq!(env_json["stats"]["offline"], true);
+    }
+
+    assert_zero_tcp_connections(&listener);
+}
+
+#[test]
+fn decide_binary_no_egress_sentinel_and_offline_fail_closed() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_decide"));
+    let tmp = TempDir::new().expect("tempdir");
+    let boot = sample_boot_packet();
+    let boot_path = tmp.path().join("boot.json");
+    std::fs::write(&boot_path, boot.to_string()).expect("write boot");
+    let empty_cfg = tmp.path().join("empty.json");
+    std::fs::write(&empty_cfg, "{}").expect("write empty cfg");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let gw_url = format!(
+        "http://{}/v1/decisions",
+        listener.local_addr().expect("addr")
+    );
+
+    let cfg_str = empty_cfg.to_str().expect("utf8");
+    let boot_str = boot_path.to_str().expect("utf8");
+
+    // Per-repo .engram/no-egress sentinel in ancestor git root blocks both rerank & ask.
+    let work_repo = tmp.path().join("corp-repo");
+    let work_sub = work_repo.join("services/billing");
+    std::fs::create_dir_all(work_repo.join(".git")).expect("mkdir .git");
+    std::fs::create_dir_all(work_repo.join(".engram")).expect("mkdir .engram");
+    std::fs::write(work_repo.join(".engram/no-egress"), "").expect("write sentinel");
+    std::fs::create_dir_all(&work_sub).expect("mkdir sub");
+
+    let sentinel_rr = std::process::Command::new(&bin)
+        .env("OPENROUTER_API_KEY", "or-live-key-should-not-be-used")
+        .env(DECIDE_BASE_URL_ENV, &gw_url)
+        .env_remove(DECIDE_OFFLINE_ENV)
+        .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
+        .current_dir(&work_sub)
+        .args([
+            "--compact",
+            "--config",
+            cfg_str,
+            "rerank-engram",
+            "--boot-json",
+            boot_str,
+            "--task",
+            "Fix billing bug",
+        ])
+        .output()
+        .expect("run decide in sentinel repo");
+    assert!(sentinel_rr.status.success());
+    let srr_json: Value = serde_json::from_slice(&sentinel_rr.stdout).expect("parse sentinel json");
+    assert_eq!(srr_json["ok"], true);
+    assert_eq!(srr_json["packet"], boot);
+    assert_eq!(srr_json["stats"]["fallback_used"], true);
+    assert_eq!(srr_json["stats"]["offline"], true);
+    assert!(
+        srr_json["stats"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no-egress")
+    );
+
+    let sentinel_ask = std::process::Command::new(&bin)
+        .env("OPENROUTER_API_KEY", "or-live-key-should-not-be-used")
+        .env(DECIDE_BASE_URL_ENV, &gw_url)
+        .env_remove(DECIDE_OFFLINE_ENV)
+        .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
+        .current_dir(&work_sub)
+        .args([
+            "--compact",
+            "--config",
+            cfg_str,
+            "ask",
+            "--input",
+            "proprietary work snippet",
+            "--noul",
+            "ok=Is this safe?",
+        ])
+        .output()
+        .expect("run decide ask in sentinel repo");
+    assert!(!sentinel_ask.status.success());
+    let ask_json: Value = serde_json::from_slice(&sentinel_ask.stdout).expect("parse ask json");
+    assert_eq!(ask_json["ok"], false);
+    assert_eq!(ask_json["offline"], true);
+    assert!(
+        ask_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no-egress")
+    );
+
+    assert_zero_tcp_connections(&listener);
+}
+
+#[test]
+fn decide_binary_offline_invalid_envelope_still_fails_closed() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_decide"));
+    let tmp = TempDir::new().expect("tempdir");
+    let empty_cfg = tmp.path().join("empty.json");
+    std::fs::write(&empty_cfg, "{}").expect("write empty cfg");
+    let bad_boot_path = tmp.path().join("bad-boot.json");
+    std::fs::write(&bad_boot_path, r#"{"v":1,"ok":false,"data":{"hot":[]}}"#).expect("write bad");
+
+    let bad_offline = std::process::Command::new(&bin)
+        .env_remove(DECIDE_OFFLINE_ENV)
+        .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
+        .current_dir(tmp.path())
+        .args([
+            "--compact",
+            "--config",
+            empty_cfg.to_str().expect("utf8"),
+            "--offline",
+            "rerank-engram",
+            "--boot-json",
+            bad_boot_path.to_str().expect("utf8"),
+            "--task",
+            "Fix bug",
+        ])
+        .output()
+        .expect("run decide --offline bad envelope");
+    assert!(!bad_offline.status.success());
+    assert!(bad_offline.stdout.is_empty());
+    let bad_err: Value = serde_json::from_slice(&bad_offline.stderr).expect("parse stderr json");
+    assert_eq!(bad_err["ok"], false);
+}
+
+#[test]
+fn decide_binary_routes_to_custom_decide_base_url_gateway() {
+    let server = MockServer::start(1, |_req| {
+        MockReply::ok_json(json!({
+            "model": "corp/decider-internal",
+            "answers": {
+                "ready": { "type": "noul", "noul": 0.91, "confidence": 0.91 }
+            },
+            "usage": { "input_tokens": 42, "cost": 0.0 }
+        }))
+    });
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_decide"));
+    let tmp = TempDir::new().expect("tempdir");
+    // Isolate from any outer .git / .engram directory by making tmp its own git root.
+    std::fs::create_dir_all(tmp.path().join(".git")).expect("mkdir .git");
+    let empty_cfg = tmp.path().join("empty.json");
+    std::fs::write(&empty_cfg, "{}").expect("write cfg");
+
+    let output = std::process::Command::new(&bin)
+        .env("OPENROUTER_API_KEY", "corp-gw-token-123456")
+        .env(DECIDE_BASE_URL_ENV, server.url("/corp/v1/decisions"))
+        .env_remove(DECIDE_OFFLINE_ENV)
+        .env_remove(ENGRAM_RERANK_OFFLINE_ENV)
+        .current_dir(tmp.path())
+        .args([
+            "--compact",
+            "--config",
+            empty_cfg.to_str().expect("utf8"),
+            "ask",
+            "--input",
+            "deployment checklist complete",
+            "--noul",
+            "ready=Ready to deploy?",
+        ])
+        .output()
+        .expect("run decide against custom gateway");
+
+    assert!(
+        output.status.success(),
+        "stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&output.stdout).expect("parse stdout");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["model"], "corp/decider-internal");
+    assert_eq!(parsed["answers"]["ready"]["value"], true);
+
+    let captured = server.captured();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].path, "/corp/v1/decisions");
+    assert_eq!(
+        captured[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer corp-gw-token-123456")
     );
 }

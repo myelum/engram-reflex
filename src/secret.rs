@@ -47,19 +47,43 @@ impl fmt::Display for SecretString {
     }
 }
 
-/// Expand a leading `~` or `~/` using the `HOME` environment variable.
-pub fn expand_tilde(raw: &str) -> PathBuf {
+fn resolve_home_dir<F>(env_lookup: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(val) = env_lookup(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Expand a leading `~`, `~/`, or `~\` using an injectable environment lookup
+/// (`HOME` first, falling back to Windows `USERPROFILE`).
+pub fn expand_tilde_with_env<F>(raw: &str, env_lookup: F) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
     if raw == "~"
-        && let Ok(home) = std::env::var("HOME")
+        && let Some(home) = resolve_home_dir(&env_lookup)
     {
         return PathBuf::from(home);
     }
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = resolve_home_dir(&env_lookup)
     {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(raw)
+}
+
+/// Expand a leading `~`, `~/`, or `~\` using `HOME` (falling back to Windows `USERPROFILE`).
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    expand_tilde_with_env(raw, |name| std::env::var(name).ok())
 }
 
 /// Returns true if the given path points at a forbidden `anthropic.env` file.
@@ -147,7 +171,7 @@ pub fn load_api_key_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let path = expand_tilde(secrets_file);
+    let path = expand_tilde_with_env(secrets_file, &env_lookup);
     if is_forbidden_secrets_path(&path) {
         return Err(
             "refusing to read anthropic.env: ANTHROPIC_API_KEY and anthropic.env are forbidden"

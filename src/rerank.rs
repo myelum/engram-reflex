@@ -46,6 +46,8 @@ pub struct RerankStats {
     pub provider: Option<Provider>,
     pub model: Option<String>,
     pub fallback_used: bool,
+    #[serde(default)]
+    pub offline: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -123,6 +125,22 @@ pub fn rerank_engram(
             top_k
         );
     }
+    if !opts.dry_run && (client.is_offline() || opts.offline) {
+        let reason = client
+            .offline_reason()
+            .unwrap_or("offline mode enabled (zero-egress)")
+            .to_owned();
+        return Ok(build_rerank_fallback(
+            boot_json,
+            FallbackContext {
+                pinned_count: protected.len(),
+                candidates_count: candidates.len(),
+                resp: None,
+                offline: true,
+                error: reason,
+            },
+        ));
+    }
     if candidates.is_empty() {
         return Ok(empty_rerank_result(boot_json, protected.len()));
     }
@@ -150,12 +168,16 @@ pub fn rerank_engram(
     if !resp.ok {
         return Ok(build_rerank_fallback(
             boot_json,
-            protected.len(),
-            candidates.len(),
-            &resp,
-            resp.error
-                .clone()
-                .unwrap_or_else(|| "rerank decision failed".to_owned()),
+            FallbackContext {
+                pinned_count: protected.len(),
+                candidates_count: candidates.len(),
+                resp: Some(&resp),
+                offline: resp.offline,
+                error: resp
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "rerank decision failed".to_owned()),
+            },
         ));
     }
     select_and_pack_rerank(boot_json, &protected, &candidates, &resp, top_k, min_score)
@@ -238,35 +260,38 @@ fn round_four(val: f64) -> f64 {
     (val * 10_000.0).round() / 10_000.0
 }
 
-fn build_rerank_fallback(
-    boot_json: &Value,
+struct FallbackContext<'a> {
     pinned_count: usize,
     candidates_count: usize,
-    resp: &DecisionResponse,
+    resp: Option<&'a DecisionResponse>,
+    offline: bool,
     error: String,
-) -> RerankResult {
-    let total = pinned_count + candidates_count;
+}
+
+fn build_rerank_fallback(boot_json: &Value, ctx: FallbackContext<'_>) -> RerankResult {
+    let total = ctx.pinned_count + ctx.candidates_count;
     let bytes_total = compact_byte_len(boot_json);
     RerankResult::Filtered {
         ok: true,
         packet: boot_json.clone(),
         stats: RerankStats {
             total_hot: total,
-            pinned: pinned_count,
-            candidates: candidates_count,
+            pinned: ctx.pinned_count,
+            candidates: ctx.candidates_count,
             kept: total,
-            kept_candidates: candidates_count,
+            kept_candidates: ctx.candidates_count,
             dropped: 0,
             bytes_before: bytes_total,
             bytes_after: bytes_total,
             est_tokens_saved: 0,
-            latency_ms: resp.latency_ms,
-            cost_usd: resp.cost_usd,
-            input_tokens: resp.input_tokens,
-            provider: Some(resp.provider),
-            model: Some(resp.model.clone()),
+            latency_ms: ctx.resp.map_or(0, |r| r.latency_ms),
+            cost_usd: ctx.resp.map_or(Some(0.0), |r| r.cost_usd),
+            input_tokens: ctx.resp.map_or(Some(0), |r| r.input_tokens),
+            provider: ctx.resp.map(|r| r.provider),
+            model: ctx.resp.map(|r| r.model.clone()),
             fallback_used: true,
-            error: Some(error),
+            offline: ctx.offline,
+            error: Some(ctx.error),
             kept_scores: None,
             dropped_scores: None,
         },
@@ -294,6 +319,7 @@ fn empty_rerank_result(boot_json: &Value, pinned_count: usize) -> RerankResult {
             provider: None,
             model: None,
             fallback_used: false,
+            offline: false,
             error: None,
             kept_scores: Some(Vec::new()),
             dropped_scores: Some(Vec::new()),
@@ -315,10 +341,13 @@ fn select_and_pack_rerank(
         let Some(score) = resp.answers.get(&qid).and_then(|ans| ans.as_score()) else {
             return Ok(build_rerank_fallback(
                 boot_json,
-                pinned.len(),
-                candidates.len(),
-                resp,
-                format!("incomplete rerank response: missing answer {qid}"),
+                FallbackContext {
+                    pinned_count: pinned.len(),
+                    candidates_count: candidates.len(),
+                    resp: Some(resp),
+                    offline: false,
+                    error: format!("incomplete rerank response: missing answer {qid}"),
+                },
             ));
         };
         let heat = item.get("heat").and_then(Value::as_f64).unwrap_or(0.0);
@@ -384,6 +413,7 @@ fn select_and_pack_rerank(
             provider: Some(resp.provider),
             model: Some(resp.model.clone()),
             fallback_used: false,
+            offline: false,
             error: None,
             kept_scores: Some(eligible.iter().map(to_mem_score).collect()),
             dropped_scores: Some(dropped_entries.iter().map(to_mem_score).collect()),

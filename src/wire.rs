@@ -138,6 +138,7 @@ pub(crate) fn parse_success(
         input_tokens,
         answers,
         error: None,
+        offline: false,
     })
 }
 
