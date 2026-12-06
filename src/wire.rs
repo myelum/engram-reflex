@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::config::Provider;
 use crate::media::{ContentBlock, build_media_block};
+use crate::secret::{SecretString, redact_secrets};
 use crate::types::{Answer, AnswerValue, DecisionRequest, DecisionResponse, Question};
 
 const MAX_ERROR_SNIPPET_CHARS: usize = 300;
@@ -51,31 +52,37 @@ pub(crate) fn build_input_content(req: &DecisionRequest) -> Result<WireInput, St
     Ok(WireInput::Blocks(blocks))
 }
 
-pub(crate) fn extract_error_message(status: u16, raw_bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw_bytes);
-    let trimmed = text.trim();
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
-        && let Some(err_val) = map.get("error")
-    {
-        if let Some(msg) = err_val.get("message").and_then(Value::as_str)
-            && !msg.is_empty()
+/// Extract a safe, secret-redacted diagnostic message from an upstream HTTP error body.
+///
+/// Only extracts decoded strings from recognized JSON error fields (`error.message`,
+/// `error` string, or `message`), scrubbing all loaded secrets *before* truncating so
+/// credentials straddling the truncation boundary can never leak. Unrecognized or raw
+/// non-JSON bodies never echo raw bytes (P1-2).
+pub(crate) fn extract_error_message_redacted(
+    status: u16,
+    raw_bytes: &[u8],
+    secrets: &[&SecretString],
+) -> String {
+    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(raw_bytes) {
+        let decoded = map
+            .get("error")
+            .and_then(|err_val| {
+                err_val
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| err_val.as_str())
+            })
+            .or_else(|| map.get("message").and_then(Value::as_str));
+
+        if let Some(msg) = decoded
+            && !msg.trim().is_empty()
         {
-            return format!(
-                "HTTP {status}: {}",
-                truncate_chars(msg, MAX_ERROR_SNIPPET_CHARS)
-            );
-        }
-        if let Some(msg) = err_val.as_str() {
-            return format!(
-                "HTTP {status}: {}",
-                truncate_chars(msg, MAX_ERROR_SNIPPET_CHARS)
-            );
+            let scrubbed = redact_secrets(msg, secrets);
+            let truncated = truncate_chars(&scrubbed, MAX_ERROR_SNIPPET_CHARS);
+            return format!("HTTP {status}: {truncated}");
         }
     }
-    format!(
-        "HTTP {status}: {}",
-        truncate_chars(trimmed, MAX_ERROR_SNIPPET_CHARS)
-    )
+    format!("HTTP {status}: upstream returned unrecognized error body")
 }
 
 pub(crate) fn parse_success(

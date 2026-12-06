@@ -7,7 +7,7 @@ use std::str::FromStr as _;
 use clap::Args;
 use serde_json::Value;
 
-use engram_reflex::secret::expand_tilde;
+use engram_reflex::secret::{expand_tilde, expand_tilde_path};
 use engram_reflex::{
     Client, ExtractOptions, ExtractSchema, MAX_EXTRACT_RAW_BYTES, MAX_ROUTE_BRIEF_BYTES,
     RouteOptions, SentinelCheck, Tier, check_no_egress_sentinel, extract, route_atom,
@@ -139,18 +139,9 @@ pub fn run_route(args: &RouteCmdArgs, client: &Client) -> Result<Value, String> 
         context: args.context.clone(),
         paths: args.paths.clone(),
         requested_tier,
-        manifest_path: args
-            .manifest
-            .as_ref()
-            .map(|p| expand_tilde(&p.to_string_lossy())),
-        playbooks_dir: args
-            .playbooks_dir
-            .as_ref()
-            .map(|p| expand_tilde(&p.to_string_lossy())),
-        roles_path: args
-            .roles
-            .as_ref()
-            .map(|p| expand_tilde(&p.to_string_lossy())),
+        manifest_path: args.manifest.as_deref().map(expand_tilde_path),
+        playbooks_dir: args.playbooks_dir.as_deref().map(expand_tilde_path),
+        roles_path: args.roles.as_deref().map(expand_tilde_path),
         max_playbooks: args.max_playbooks,
         min_score: args.min_score,
         model: args.model.clone(),
@@ -192,7 +183,7 @@ fn collect_command_input_paths(command: &Commands) -> Vec<PathBuf> {
             push_at_file(&mut paths, input.as_deref());
             push_at_file(&mut paths, questions_json.as_deref());
             for m in media {
-                paths.push(expand_tilde(&m.to_string_lossy()));
+                paths.push(expand_tilde_path(m));
             }
         }
         Commands::RerankEngram {
@@ -217,11 +208,11 @@ fn collect_command_input_paths(command: &Commands) -> Vec<PathBuf> {
             }
         }
         Commands::CheckUi { image, .. } => {
-            paths.push(expand_tilde(&image.to_string_lossy()));
+            paths.push(expand_tilde_path(image));
         }
         Commands::Extract(args) => {
             if let Some(file) = &args.file {
-                paths.push(expand_tilde(&file.to_string_lossy()));
+                paths.push(expand_tilde_path(file));
             }
             push_at_file(&mut paths, args.input.as_deref());
         }
@@ -232,13 +223,13 @@ fn collect_command_input_paths(command: &Commands) -> Vec<PathBuf> {
                 paths.push(expand_tilde(raw_path));
             }
             if let Some(m) = &args.manifest {
-                paths.push(expand_tilde(&m.to_string_lossy()));
+                paths.push(expand_tilde_path(m));
             }
             if let Some(d) = &args.playbooks_dir {
-                paths.push(expand_tilde(&d.to_string_lossy()));
+                paths.push(expand_tilde_path(d));
             }
             if let Some(r) = &args.roles {
-                paths.push(expand_tilde(&r.to_string_lossy()));
+                paths.push(expand_tilde_path(r));
             }
         }
     }
@@ -256,7 +247,7 @@ fn push_at_file(paths: &mut Vec<PathBuf>, spec: Option<&str>) {
 
 fn load_extract_input(args: &ExtractCmdArgs) -> Result<String, String> {
     if let Some(file) = &args.file {
-        let path = expand_tilde(&file.to_string_lossy());
+        let path = expand_tilde_path(file);
         return read_bounded_file(&path, MAX_EXTRACT_RAW_BYTES, "extract input");
     }
     match args.input.as_deref() {

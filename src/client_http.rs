@@ -8,7 +8,7 @@ use crate::config::Provider;
 use crate::egress::{DECIDE_CUSTOM_API_KEY_ENV, is_custom_gateway_url};
 use crate::secret::{SecretString, load_api_key, redact_secrets};
 use crate::types::{DecisionResponse, Question};
-use crate::wire::{GeminiPayload, OpenRouterPayload, WireInput, extract_error_message};
+use crate::wire::{GeminiPayload, OpenRouterPayload, WireInput, extract_error_message_redacted};
 
 const USER_AGENT: &str = "decide-cli/1.0";
 
@@ -175,9 +175,8 @@ where
             ))),
         };
     }
-    // Decode JSON escapes FIRST, then redact the loaded secret while it is still in scope.
-    let decoded = extract_error_message(status, &raw_bytes);
-    let safe_msg = redact_secrets(&decoded, &[api_key]);
+    // Decode recognized JSON error message and redact BEFORE truncating (no raw body echo).
+    let safe_msg = extract_error_message_redacted(status, &raw_bytes, &[api_key]);
     Ok(ChatHttpOutcome::HttpError {
         status,
         message: safe_msg,

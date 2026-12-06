@@ -1,5 +1,6 @@
 //! Typed data models for spawn-time `decide route` (`route.v1`).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -118,4 +119,100 @@ pub struct RouteResult {
     pub playbook_scores: Option<Vec<PlaybookScore>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Parsed `roles.json` configuration for fail-closed upward floor clamping.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RolesCatalog {
+    #[serde(default)]
+    pub roles: BTreeMap<String, RoleEntry>,
+    #[serde(default)]
+    pub aliases: BTreeMap<String, String>,
+    /// Distinguishes an absent default roles file from a loaded catalog.
+    #[serde(skip)]
+    pub absent: bool,
+}
+
+impl RolesCatalog {
+    /// Construct an absent-catalog marker (triggers fail-closed conservative `Tier::High` floor).
+    pub fn absent() -> Self {
+        Self {
+            roles: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            absent: true,
+        }
+    }
+
+    /// Return `true` when this catalog was loaded (not an absent default file).
+    pub const fn is_loaded(&self) -> bool {
+        !self.absent
+    }
+
+    /// Strictly validate that `roles.json` is non-empty, all pool/effort tiers are valid,
+    /// and every alias resolves to a defined role.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.absent {
+            return Ok(());
+        }
+        if self.roles.is_empty() {
+            return Err("invalid roles.json: 'roles' map must be non-empty".to_owned());
+        }
+        for (role_name, entry) in &self.roles {
+            if entry.pool.is_empty() {
+                return Err(format!(
+                    "invalid roles.json: role {role_name:?} must have at least one pool entry"
+                ));
+            }
+            for pool_entry in &entry.pool {
+                if Tier::parse_str(&pool_entry.effort).is_none() {
+                    return Err(format!(
+                        "invalid roles.json: role {role_name:?} has unrecognized pool effort {:?}",
+                        pool_entry.effort
+                    ));
+                }
+                if let Some(when_clause) = &pool_entry.when
+                    && when_clause.trim().is_empty()
+                {
+                    return Err(format!(
+                        "invalid roles.json: role {role_name:?} has empty 'when' condition"
+                    ));
+                }
+            }
+            for effort in &entry.efforts {
+                if Tier::parse_str(effort).is_none() {
+                    return Err(format!(
+                        "invalid roles.json: role {role_name:?} has unrecognized effort {effort:?}"
+                    ));
+                }
+            }
+        }
+        for (alias, target) in &self.aliases {
+            if !self.roles.contains_key(target) {
+                return Err(format!(
+                    "invalid roles.json: alias {alias:?} points to unknown role {target:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Single role definition inside `roles.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoleEntry {
+    #[serde(default)]
+    pub edits: bool,
+    #[serde(default)]
+    pub pool: Vec<RolePoolEntry>,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+}
+
+/// Model pool entry inside a role definition.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RolePoolEntry {
+    #[serde(default)]
+    pub effort: String,
+    #[serde(default)]
+    pub when: Option<String>,
 }

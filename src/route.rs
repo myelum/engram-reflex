@@ -14,10 +14,12 @@ use crate::param_profiles::{
     DECIDE_ROUTE_MODEL_ENV, DEFAULT_ROUTE_FALLBACK_MODEL, DEFAULT_ROUTE_MODEL,
     resolve_env_model_with,
 };
+use crate::route_catalog::{
+    check_route_options_no_egress, load_playbooks_checked, load_roles_checked,
+};
 use crate::route_offline::{
-    ClampContext, RolesCatalog, check_route_options_no_egress, clamp_tier_upward,
-    detect_deterministic_risk_flags, load_playbooks, load_roles_catalog, score_playbooks_offline,
-    select_mcp_profile,
+    ClampContext, RolesCatalog, clamp_tier_upward, detect_deterministic_risk_flags,
+    score_playbooks_offline, select_mcp_profile,
 };
 pub use crate::route_types::{
     PlaybookScore, PlaybookSpec, RouteBackend, RouteOptions, RouteResult, Tier,
@@ -50,14 +52,7 @@ const PLAYBOOK_SCORE_RUBRIC: [&str; 4] = [
     "3: essential playbook directly matching this brief's core risk or workflow",
 ];
 
-/// Route an atom/subagent brief once at spawn time into `0..=2` playbooks, MCP profile,
-/// risk flags, and a `roles.json`-clamped tier (`route.v1`).
-pub fn route_atom(
-    client: &Client,
-    brief: &str,
-    opts: &RouteOptions,
-) -> Result<RouteResult, String> {
-    let started = Instant::now();
+fn validate_brief(brief: &str) -> Result<(), String> {
     if brief.len() > MAX_ROUTE_BRIEF_BYTES {
         return Err(format!(
             "route brief exceeds maximum size of {MAX_ROUTE_BRIEF_BYTES} bytes"
@@ -66,9 +61,33 @@ pub fn route_atom(
     if brief.trim().is_empty() {
         return Err("route brief cannot be empty".to_owned());
     }
-    let playbooks = load_playbooks(opts.manifest_path.as_deref(), opts.playbooks_dir.as_deref())?;
-    let roles = load_roles_catalog(opts.roles_path.as_deref())?;
-    route_with_catalogs(client, brief, &playbooks, &roles, opts, started)
+    Ok(())
+}
+
+/// Route an atom/subagent brief once at spawn time into `0..=2` playbooks, MCP profile,
+/// risk flags, and a `roles.json`-clamped tier (`route.v1`).
+pub fn route_atom(
+    client: &Client,
+    brief: &str,
+    opts: &RouteOptions,
+) -> Result<RouteResult, String> {
+    let started = Instant::now();
+    validate_brief(brief)?;
+    let loaded_pb =
+        load_playbooks_checked(opts.manifest_path.as_deref(), opts.playbooks_dir.as_deref())?;
+    let (roles, roles_offline) = load_roles_checked(opts.roles_path.as_deref())?;
+    let mut effective_opts = opts.clone();
+    if loaded_pb.offline_reason.is_some() || roles_offline.is_some() {
+        effective_opts.offline = true;
+    }
+    route_with_catalogs(
+        client,
+        brief,
+        &loaded_pb.playbooks,
+        &roles,
+        &effective_opts,
+        started,
+    )
 }
 
 /// Route an atom brief using pre-loaded playbook and role catalogs.
@@ -80,14 +99,7 @@ pub fn route_with_catalogs(
     opts: &RouteOptions,
     started: Instant,
 ) -> Result<RouteResult, String> {
-    if brief.len() > MAX_ROUTE_BRIEF_BYTES {
-        return Err(format!(
-            "route brief exceeds maximum size of {MAX_ROUTE_BRIEF_BYTES} bytes"
-        ));
-    }
-    if brief.trim().is_empty() {
-        return Err("route brief cannot be empty".to_owned());
-    }
+    validate_brief(brief)?;
     roles.validate()?;
     let max_k = opts
         .max_playbooks
@@ -199,25 +211,8 @@ fn execute_online_route(mut ctx: OnlineRouteCtx<'_>) -> Result<RouteResult, Stri
                 });
             }
             Err(validation_err) => {
-                // Missing/invalid safety answers MUST NOT be interpreted as safe:
-                // raise `safety_unverified` so the fail-closed floor clamps upward to High.
-                ctx.risk_flags.insert("safety_unverified".to_owned());
-                let scores = score_playbooks_offline(ctx.brief, &ctx.opts.paths, ctx.playbooks);
-                return finalize_route(FinalizeInput {
-                    brief: ctx.brief,
-                    opts: ctx.opts,
-                    roles: ctx.roles,
-                    scores,
-                    risk_flags: ctx.risk_flags,
-                    max_k: ctx.max_k,
-                    min_score: ctx.min_score,
-                    backend: RouteBackend::OfflineRust,
-                    model: None,
-                    fallback_used: true,
-                    offline: false,
-                    latency_ms: elapsed_millis(ctx.started),
-                    error: Some(validation_err),
-                });
+                // Missing/invalid safety answers MUST NOT be interpreted as safe.
+                return finalize_online_fallback(ctx, false, validation_err);
             }
         }
     }
@@ -225,9 +220,15 @@ fn execute_online_route(mut ctx: OnlineRouteCtx<'_>) -> Result<RouteResult, Stri
     let err_msg = resp
         .error
         .unwrap_or_else(|| "online decisions routing failed".to_owned());
-    // Any online failure (wire normalization error, wrong-type noul, missing answers,
-    // HTTP error, or transport timeout) leaves safety evidence unverified: raise conservative floor.
-    if !resp.offline {
+    finalize_online_fallback(ctx, resp.offline, err_msg)
+}
+
+fn finalize_online_fallback(
+    mut ctx: OnlineRouteCtx<'_>,
+    offline: bool,
+    error: String,
+) -> Result<RouteResult, String> {
+    if !offline {
         ctx.risk_flags.insert("safety_unverified".to_owned());
     }
     let scores = score_playbooks_offline(ctx.brief, &ctx.opts.paths, ctx.playbooks);
@@ -242,9 +243,9 @@ fn execute_online_route(mut ctx: OnlineRouteCtx<'_>) -> Result<RouteResult, Stri
         backend: RouteBackend::OfflineRust,
         model: None,
         fallback_used: true,
-        offline: resp.offline,
+        offline,
         latency_ms: elapsed_millis(ctx.started),
-        error: Some(err_msg),
+        error: Some(error),
     })
 }
 

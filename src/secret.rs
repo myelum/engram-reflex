@@ -83,6 +83,17 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     expand_tilde_with_env(raw, |name| std::env::var(name).ok())
 }
 
+/// Losslessly expand a leading `~`, `~/`, or `~\` on a `&Path`, preserving non-UTF-8
+/// `OsStr` paths untouched without `.to_string_lossy()` mangling (P1-1).
+pub fn expand_tilde_path(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str()
+        && (s == "~" || s.starts_with("~/") || s.starts_with("~\\"))
+    {
+        return expand_tilde(s);
+    }
+    path.to_path_buf()
+}
+
 /// Returns true if the given path points at a forbidden `anthropic.env` file.
 pub fn is_forbidden_secrets_path(path: &Path) -> bool {
     path.file_name()

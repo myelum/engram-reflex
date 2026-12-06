@@ -1,14 +1,14 @@
 //! Playbook catalog and `roles.json` loaders for spawn-time `decide route`.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::route::{PlaybookSpec, Tier};
-use crate::secret::expand_tilde;
+use crate::egress::check_no_egress_sentinel;
+use crate::route::{PlaybookSpec, RouteOptions};
+pub use crate::route_types::{RoleEntry, RolePoolEntry, RolesCatalog};
+use crate::secret::{expand_tilde, expand_tilde_path};
 
 /// Default playbooks directory when neither `--manifest` nor `--playbooks-dir` is given.
 pub const DEFAULT_PLAYBOOKS_DIR: &str = "~/.agents/playbooks";
@@ -117,114 +117,81 @@ const BUILTIN_PLAYBOOKS: [(&str, &str, &[&str]); 16] = [
     ),
 ];
 
-/// Parsed `roles.json` configuration for fail-closed upward floor clamping.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RolesCatalog {
-    #[serde(default)]
-    pub roles: BTreeMap<String, RoleEntry>,
-    #[serde(default)]
-    pub aliases: BTreeMap<String, String>,
-    /// Distinguishes an absent default roles file from a loaded catalog.
-    #[serde(skip)]
-    pub absent: bool,
-}
-
-impl RolesCatalog {
-    /// Construct an absent-catalog marker (triggers fail-closed conservative `Tier::High` floor).
-    pub fn absent() -> Self {
-        Self {
-            roles: BTreeMap::new(),
-            aliases: BTreeMap::new(),
-            absent: true,
+/// Inspect all file, directory (including followed `.md` entries), and target paths inside
+/// `RouteOptions` for `.engram/no-egress` losslessly without `.to_string_lossy()` (P1-1).
+pub(crate) fn check_route_options_no_egress(opts: &RouteOptions) -> Option<String> {
+    for path in [&opts.manifest_path, &opts.playbooks_dir, &opts.roles_path]
+        .into_iter()
+        .flatten()
+    {
+        let expanded = expand_tilde_path(path);
+        if let Some(reason) = check_no_egress_sentinel(&expanded).offline_reason() {
+            return Some(reason);
         }
     }
-
-    /// Return `true` when this catalog was loaded (not an absent default file).
-    pub const fn is_loaded(&self) -> bool {
-        !self.absent
-    }
-
-    /// Strictly validate that `roles.json` is non-empty, all pool/effort tiers are valid,
-    /// and every alias resolves to a defined role.
-    pub fn validate(&self) -> Result<(), String> {
-        if self.absent {
-            return Ok(());
-        }
-        if self.roles.is_empty() {
-            return Err("invalid roles.json: 'roles' map must be non-empty".to_owned());
-        }
-        for (role_name, entry) in &self.roles {
-            if entry.pool.is_empty() {
-                return Err(format!(
-                    "invalid roles.json: role {role_name:?} must have at least one pool entry"
+    if let Some(dir) = &opts.playbooks_dir {
+        let expanded = expand_tilde_path(dir);
+        match fs::read_dir(&expanded) {
+            Ok(entries) => {
+                for entry_res in entries {
+                    let entry = match entry_res {
+                        Ok(e) => e,
+                        Err(err) => {
+                            return Some(format!(
+                                "offline mode (fail-closed): failed to read playbooks dir entry: {err}"
+                            ));
+                        }
+                    };
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("md")
+                        && let Some(reason) = check_no_egress_sentinel(&p).offline_reason()
+                    {
+                        return Some(reason);
+                    }
+                }
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                return Some(format!(
+                    "offline mode (fail-closed): failed to read playbooks dir {}: {err}",
+                    expanded.display()
                 ));
             }
-            for pool_entry in &entry.pool {
-                if Tier::parse_str(&pool_entry.effort).is_none() {
-                    return Err(format!(
-                        "invalid roles.json: role {role_name:?} has unrecognized pool effort {:?}",
-                        pool_entry.effort
-                    ));
-                }
-                if let Some(when_clause) = &pool_entry.when
-                    && when_clause.trim().is_empty()
-                {
-                    return Err(format!(
-                        "invalid roles.json: role {role_name:?} has empty 'when' condition"
-                    ));
-                }
-            }
-            for effort in &entry.efforts {
-                if Tier::parse_str(effort).is_none() {
-                    return Err(format!(
-                        "invalid roles.json: role {role_name:?} has unrecognized effort {effort:?}"
-                    ));
-                }
-            }
+            Err(_) => {}
         }
-        for (alias, target) in &self.aliases {
-            if !self.roles.contains_key(target) {
-                return Err(format!(
-                    "invalid roles.json: alias {alias:?} points to unknown role {target:?}"
-                ));
-            }
-        }
-        Ok(())
     }
+    for raw_target in &opts.paths {
+        let expanded = expand_tilde(raw_target);
+        if let Some(reason) = check_no_egress_sentinel(&expanded).offline_reason() {
+            return Some(reason);
+        }
+    }
+    None
 }
 
-/// Single role definition inside `roles.json`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RoleEntry {
-    #[serde(default)]
-    pub edits: bool,
-    #[serde(default)]
-    pub pool: Vec<RolePoolEntry>,
-    #[serde(default)]
-    pub efforts: Vec<String>,
-}
-
-/// Model pool entry inside a role definition.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RolePoolEntry {
-    #[serde(default)]
-    pub effort: String,
-    #[serde(default)]
-    pub when: Option<String>,
+/// Loaded playbook catalog paired with any zero-egress sentinel reason discovered on the
+/// actual manifest, directory, default playbooks path, or followed `.md` entry (P1-1).
+pub(crate) struct LoadedPlaybooks {
+    pub(crate) playbooks: Vec<PlaybookSpec>,
+    pub(crate) offline_reason: Option<String>,
 }
 
 /// Load and strictly validate a `RolesCatalog` from an explicit path or default
-/// `~/.config/crew/roles.json`.
-pub fn load_roles_catalog(explicit_path: Option<&Path>) -> Result<RolesCatalog, String> {
-    if let Some(path) = explicit_path {
-        let raw = fs::read_to_string(path)
+/// `~/.config/crew/roles.json`, checking the actual resolved path for `.engram/no-egress`.
+pub(crate) fn load_roles_checked(
+    explicit_path: Option<&Path>,
+) -> Result<(RolesCatalog, Option<String>), String> {
+    if let Some(raw_path) = explicit_path {
+        let path = expand_tilde_path(raw_path);
+        let offline = check_no_egress_sentinel(&path).offline_reason();
+        let raw = fs::read_to_string(&path)
             .map_err(|err| format!("failed to read roles file {}: {err}", path.display()))?;
         let catalog: RolesCatalog = serde_json::from_str(&raw)
             .map_err(|err| format!("invalid roles JSON {}: {err}", path.display()))?;
         catalog.validate()?;
-        return Ok(catalog);
+        return Ok((catalog, offline));
     }
     let default_path = expand_tilde(DEFAULT_ROLES_PATH);
+    let offline = check_no_egress_sentinel(&default_path).offline_reason();
     match fs::symlink_metadata(&default_path) {
         Ok(_) => {
             let raw = fs::read_to_string(&default_path).map_err(|err| {
@@ -236,14 +203,62 @@ pub fn load_roles_catalog(explicit_path: Option<&Path>) -> Result<RolesCatalog, 
             let catalog: RolesCatalog = serde_json::from_str(&raw)
                 .map_err(|err| format!("invalid roles JSON {}: {err}", default_path.display()))?;
             catalog.validate()?;
-            Ok(catalog)
+            Ok((catalog, offline))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(RolesCatalog::absent()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok((RolesCatalog::absent(), offline))
+        }
         Err(err) => Err(format!(
             "failed to stat default roles file {}: {err}",
             default_path.display()
         )),
     }
+}
+
+/// Load and strictly validate a `RolesCatalog` from an explicit path or default
+/// `~/.config/crew/roles.json`.
+pub fn load_roles_catalog(explicit_path: Option<&Path>) -> Result<RolesCatalog, String> {
+    load_roles_checked(explicit_path).map(|(catalog, _)| catalog)
+}
+
+/// Load candidate playbooks while enforcing `.engram/no-egress` sentinel checks on the
+/// actual manifest, directory, default playbooks path, AND every followed `.md` entry.
+pub(crate) fn load_playbooks_checked(
+    manifest_path: Option<&Path>,
+    playbooks_dir: Option<&Path>,
+) -> Result<LoadedPlaybooks, String> {
+    if let Some(raw_path) = manifest_path {
+        let path = expand_tilde_path(raw_path);
+        let offline_reason = check_no_egress_sentinel(&path).offline_reason();
+        let playbooks = load_playbooks_from_manifest(&path)?;
+        return Ok(LoadedPlaybooks {
+            playbooks,
+            offline_reason,
+        });
+    }
+    if let Some(raw_dir) = playbooks_dir {
+        let dir = expand_tilde_path(raw_dir);
+        return load_playbooks_from_dir_checked(&dir);
+    }
+    let default_dir = expand_tilde(DEFAULT_PLAYBOOKS_DIR);
+    let default_offline = check_no_egress_sentinel(&default_dir).offline_reason();
+    if default_dir.is_dir() {
+        let mut loaded = load_playbooks_from_dir_checked(&default_dir)?;
+        if loaded.offline_reason.is_none() {
+            loaded.offline_reason = default_offline;
+        }
+        if !loaded.playbooks.is_empty() {
+            return Ok(loaded);
+        }
+        return Ok(LoadedPlaybooks {
+            playbooks: builtin_playbooks(),
+            offline_reason: loaded.offline_reason,
+        });
+    }
+    Ok(LoadedPlaybooks {
+        playbooks: builtin_playbooks(),
+        offline_reason: default_offline,
+    })
 }
 
 /// Load candidate playbooks from an explicit manifest, a playbooks directory,
@@ -252,20 +267,7 @@ pub fn load_playbooks(
     manifest_path: Option<&Path>,
     playbooks_dir: Option<&Path>,
 ) -> Result<Vec<PlaybookSpec>, String> {
-    if let Some(path) = manifest_path {
-        return load_playbooks_from_manifest(path);
-    }
-    if let Some(dir) = playbooks_dir {
-        return load_playbooks_from_dir(dir);
-    }
-    let default_dir = expand_tilde(DEFAULT_PLAYBOOKS_DIR);
-    if default_dir.is_dir() {
-        let loaded = load_playbooks_from_dir(&default_dir)?;
-        if !loaded.is_empty() {
-            return Ok(loaded);
-        }
-    }
-    Ok(builtin_playbooks())
+    load_playbooks_checked(manifest_path, playbooks_dir).map(|loaded| loaded.playbooks)
 }
 
 /// Return the built-in 16-playbook catalog.
@@ -341,17 +343,33 @@ fn load_playbooks_from_manifest(path: &Path) -> Result<Vec<PlaybookSpec>, String
     Ok(out)
 }
 
-fn load_playbooks_from_dir(dir: &Path) -> Result<Vec<PlaybookSpec>, String> {
+fn load_playbooks_from_dir_checked(dir: &Path) -> Result<LoadedPlaybooks, String> {
+    let mut offline_reason = check_no_egress_sentinel(dir).offline_reason();
     if !dir.is_dir() {
         return Err(format!("playbooks directory not found: {}", dir.display()));
     }
     let entries = fs::read_dir(dir)
         .map_err(|err| format!("failed to read playbooks dir {}: {err}", dir.display()))?;
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                if offline_reason.is_none() {
+                    offline_reason = Some(format!(
+                        "offline mode (fail-closed): failed to read playbooks dir entry: {err}"
+                    ));
+                }
+                continue;
+            }
+        };
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
+        }
+        // Check EVERY followed `.md` entry (including symlinks pointing into protected repos).
+        if offline_reason.is_none() {
+            offline_reason = check_no_egress_sentinel(&path).offline_reason();
         }
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
@@ -371,7 +389,10 @@ fn load_playbooks_from_dir(dir: &Path) -> Result<Vec<PlaybookSpec>, String> {
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(out)
+    Ok(LoadedPlaybooks {
+        playbooks: out,
+        offline_reason,
+    })
 }
 
 fn summarize_playbook_markdown(content: &str) -> String {

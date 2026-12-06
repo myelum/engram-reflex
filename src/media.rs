@@ -7,7 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
-use crate::secret::expand_tilde;
+use crate::secret::expand_tilde_path;
 
 /// Maximum PDF document size (50 MiB).
 pub const MAX_PDF_BYTES: u64 = 50 * 1024 * 1024;
@@ -28,7 +28,7 @@ pub enum ContentBlock {
 
 /// Read and base64-encode a local image, PDF, audio, or video file into a `ContentBlock`.
 pub fn build_media_block(media_path: &Path) -> Result<ContentBlock, String> {
-    let path = expand_tilde(&media_path.to_string_lossy());
+    let path = expand_tilde_path(media_path);
     if !path.is_file() {
         return Err(format!("media file not found: {}", path.display()));
     }

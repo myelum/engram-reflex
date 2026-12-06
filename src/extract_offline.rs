@@ -92,6 +92,10 @@ pub fn extract_failure_v1_offline(raw: &str) -> Result<FailureV1, String> {
             in_error_block = true;
             in_warning_block = false;
             saw_failure_evidence = true;
+        } else if in_warning_block && is_warning_source_snippet_line(trimmed) {
+            // Quoted source lines (e.g. `12 | let s = "linker failed";`) and caret underlines
+            // inside an active rustc warning block are not failure diagnostics (P2-1).
+            continue;
         } else if has_unresolved_failure_evidence(trimmed) {
             // Detect real failure markers regardless of warning-block state or prefixes
             // like `| linker failed` or `= note: undefined reference to ...` (P1-4).
@@ -99,7 +103,7 @@ pub fn extract_failure_v1_offline(raw: &str) -> Result<FailureV1, String> {
             in_warning_block = false;
             in_error_block = true;
         } else if in_warning_block {
-            // Only skip non-failure continuation lines while actually inside a warning block.
+            // Skip remaining benign continuation lines (e.g. `--> file:line`, `= note: #[warn(...)]`).
             continue;
         }
 
@@ -189,6 +193,22 @@ fn extract_error_codes(
 
 fn is_warning_header(trimmed: &str) -> bool {
     trimmed.starts_with("warning:") || trimmed.starts_with("warning[")
+}
+
+/// Return `true` for rustc source-gutter snippets (`12 | let s = "...";`) and caret
+/// underline lines (`| ^^^ help: ...`) displayed inside an active `warning:` block.
+/// Standalone lines like `| linker failed` do NOT match.
+fn is_warning_source_snippet_line(trimmed: &str) -> bool {
+    if let Some(rest) = trimmed.strip_prefix('|') {
+        let r = rest.trim();
+        return r.is_empty() || r.starts_with('^') || r.starts_with('-') || r.starts_with('~');
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        let after_digits = trimmed[digits..].trim_start();
+        return after_digits.starts_with('|');
+    }
+    false
 }
 
 fn is_error_or_failure_header(trimmed: &str) -> bool {

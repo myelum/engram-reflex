@@ -155,7 +155,9 @@ impl MockServer {
 
 impl Drop for MockServer {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
+        if !std::thread::panicking()
+            && let Some(handle) = self.handle.take()
+        {
             let _ = handle.join();
         }
     }
@@ -1632,4 +1634,317 @@ fn r3_p2_1_producer_emitted_ir_v1_with_line_zero_accepted_when_unresolved() {
         )
         .is_err()
     );
+}
+
+// ---------- Terra R4 P1-1..P1-3 & P2-1 Regression Tests ----------
+
+#[test]
+fn r4_p1_1_default_playbooks_path_in_protected_home_triggers_zero_sockets() {
+    let root = TempDir::new().expect("tempdir");
+    let home = root.path().join("protected_home");
+    let cwd = root.path().join("open_cwd");
+    std::fs::create_dir_all(home.join(".git")).expect("home git");
+    std::fs::create_dir_all(home.join(".engram")).expect("engram");
+    std::fs::write(home.join(".engram/no-egress"), "").expect("sentinel");
+    std::fs::create_dir_all(home.join(".agents/playbooks")).expect("playbooks");
+    std::fs::write(
+        home.join(".agents/playbooks/threat-model.md"),
+        "# Threat Model\nConfidential security review guidance.\n",
+    )
+    .expect("pb");
+    std::fs::create_dir_all(home.join(".config/crew")).expect("crew");
+    std::fs::write(
+        home.join(".config/crew/roles.json"),
+        serde_json::to_string(&sample_roles()).expect("roles json"),
+    )
+    .expect("roles");
+    std::fs::create_dir_all(cwd.join(".git")).expect("cwd git");
+
+    let probe = ZeroSocketProbe::start();
+    let bin = env!("CARGO_BIN_EXE_decide");
+    let out = Command::new(bin)
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env(DECIDE_BASE_URL_ENV, probe.url("/api/alpha/decisions"))
+        .env(DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, "1")
+        .env(DECIDE_CUSTOM_API_KEY_ENV, "sk-test-default-home-123456")
+        .env_remove(DECIDE_OFFLINE_ENV)
+        .args(["route", "--brief", "Review auth boundary"])
+        .output()
+        .expect("run decide route");
+    assert!(
+        out.status.success(),
+        "decide route should succeed offline: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("route json");
+    assert_eq!(parsed["offline"], json!(true));
+    assert_eq!(parsed["backend"], json!("offline_rust"));
+    assert_eq!(
+        probe.hits(),
+        0,
+        "default ~/.agents/playbooks inside .engram/no-egress MUST emit zero sockets"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r4_p1_1_symlinked_playbook_entry_in_unprotected_dir_triggers_zero_sockets() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempDir::new().expect("tempdir");
+    let protected = root.path().join("protected_repo");
+    let open_dir = root.path().join("open_playbooks");
+    std::fs::create_dir_all(protected.join(".git")).expect("git");
+    std::fs::create_dir_all(protected.join(".engram")).expect("engram");
+    std::fs::write(protected.join(".engram/no-egress"), "").expect("sentinel");
+    let secret_pb = protected.join("threat-model.md");
+    std::fs::write(&secret_pb, "# Secret Playbook\nProprietary threat info.\n").expect("pb");
+    std::fs::create_dir_all(&open_dir).expect("open dir");
+    symlink(&secret_pb, open_dir.join("threat-model.md")).expect("symlink");
+
+    let roles_file = root.path().join("roles.json");
+    std::fs::write(
+        &roles_file,
+        serde_json::to_string(&sample_roles()).expect("roles"),
+    )
+    .expect("write roles");
+
+    let probe = ZeroSocketProbe::start();
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(probe.url("/api/alpha/decisions"), probe.url("/gemini"))
+        .with_api_key(
+            Provider::OpenRouter,
+            SecretString::new("or-test-key-symlink-pb"),
+        );
+
+    let res = route_atom(
+        &client,
+        "Audit symlink traversal boundary",
+        &RouteOptions {
+            playbooks_dir: Some(open_dir),
+            roles_path: Some(roles_file),
+            ..RouteOptions::default()
+        },
+    )
+    .expect("offline fallback");
+    assert!(res.offline);
+    assert_eq!(res.backend, RouteBackend::OfflineRust);
+    assert_eq!(
+        probe.hits(),
+        0,
+        "symlinked .md entry into protected repo MUST emit zero sockets"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r4_p1_1_non_utf8_protected_manifest_path_triggers_zero_sockets() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let root = TempDir::new().expect("tempdir");
+    let non_utf8_dir = root
+        .path()
+        .join(OsString::from_vec(b"prot-\xff-repo".to_vec()));
+    std::fs::create_dir_all(non_utf8_dir.join(".git")).expect("git");
+    std::fs::create_dir_all(non_utf8_dir.join(".engram")).expect("engram");
+    std::fs::write(non_utf8_dir.join(".engram/no-egress"), "").expect("sentinel");
+    let manifest = non_utf8_dir.join("manifest.json");
+    std::fs::write(
+        &manifest,
+        r#"[{"id":"threat-model","description":"Confidential check","tags":["security"]}]"#,
+    )
+    .expect("manifest");
+    let roles_file = root.path().join("roles.json");
+    std::fs::write(
+        &roles_file,
+        serde_json::to_string(&sample_roles()).expect("roles"),
+    )
+    .expect("roles");
+
+    let probe = ZeroSocketProbe::start();
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(probe.url("/api/alpha/decisions"), probe.url("/gemini"))
+        .with_api_key(
+            Provider::OpenRouter,
+            SecretString::new("or-test-key-non-utf8"),
+        );
+
+    let res = route_atom(
+        &client,
+        "Audit security boundary",
+        &RouteOptions {
+            manifest_path: Some(manifest),
+            roles_path: Some(roles_file),
+            ..RouteOptions::default()
+        },
+    )
+    .expect("offline fallback");
+    assert!(res.offline);
+    assert_eq!(res.backend, RouteBackend::OfflineRust);
+    assert_eq!(
+        probe.hits(),
+        0,
+        "non-UTF-8 protected manifest path MUST be checked losslessly with zero sockets"
+    );
+}
+
+#[test]
+fn r4_p1_2_encoded_and_boundary_straddling_credentials_never_leak() {
+    let secret = "sk-or-v1-secret-9988776655";
+    let secret_prefix = "sk-or-v1-se";
+    let secret_suffix = "9988776655";
+    let pad = "a".repeat(288);
+    let straddling_msg = format!("{pad}{secret} trailing-context");
+
+    let server = MockServer::start(4, move |idx, _path, _body| match idx {
+        // 0: Chat unrecognized JSON body containing JSON-escaped credential
+        // 1: Decisions unrecognized JSON body containing JSON-escaped credential
+        0 | 1 => MockReply {
+            status: 401,
+            body: r#"{"weird":"\u0073k-or-v1-secret-9988776655"}"#.to_owned(),
+            delay: Duration::ZERO,
+        },
+        // 2: Chat recognized error.message with credential straddling 300-char boundary
+        // 3: Decisions recognized error.message with credential straddling 300-char boundary
+        _ => MockReply::json(401, json!({"error": {"message": straddling_msg}})),
+    });
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(server.url("/api/alpha/decisions"), server.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new(secret));
+
+    let chat_unrec = extract(
+        &client,
+        ExtractSchema::FailureV1,
+        "test result: ok. 1 passed; 0 failed;",
+        &ExtractOptions::default(),
+    )
+    .expect("chat fallback");
+    let chat_unrec_err = chat_unrec.error.unwrap_or_default();
+    assert!(chat_unrec_err.contains("unrecognized error body"));
+    assert!(!chat_unrec_err.contains(secret_prefix));
+    assert!(!chat_unrec_err.contains(secret_suffix));
+    assert!(!chat_unrec_err.contains("\\u0073"));
+
+    let mut q = std::collections::BTreeMap::new();
+    q.insert("q".to_owned(), Question::noul("safe?"));
+    let req = DecisionRequest {
+        text: "hello".to_owned(),
+        questions: q,
+        media_paths: Vec::new(),
+        provider: Some(Provider::OpenRouter),
+        model: None,
+        timeout_ms: Some(1_000),
+    };
+    let dec_unrec = client.decide(&req);
+    let dec_unrec_err = dec_unrec.error.unwrap_or_default();
+    assert!(dec_unrec_err.contains("unrecognized error body"));
+    assert!(!dec_unrec_err.contains(secret_prefix));
+    assert!(!dec_unrec_err.contains(secret_suffix));
+    assert!(!dec_unrec_err.contains("\\u0073"));
+
+    let chat_straddle = extract(
+        &client,
+        ExtractSchema::FailureV1,
+        "test result: ok. 1 passed; 0 failed;",
+        &ExtractOptions::default(),
+    )
+    .expect("chat straddle fallback");
+    let chat_straddle_err = chat_straddle.error.unwrap_or_default();
+    assert!(
+        chat_straddle_err.contains("[REDACTED]"),
+        "expected redaction before truncation: {chat_straddle_err}"
+    );
+    assert!(!chat_straddle_err.contains(secret_prefix));
+    assert!(!chat_straddle_err.contains(secret_suffix));
+
+    let dec_straddle = client.decide(&req);
+    let dec_straddle_err = dec_straddle.error.unwrap_or_default();
+    assert!(
+        dec_straddle_err.contains("[REDACTED]"),
+        "expected redaction before truncation: {dec_straddle_err}"
+    );
+    assert!(!dec_straddle_err.contains(secret_prefix));
+    assert!(!dec_straddle_err.contains(secret_suffix));
+}
+
+#[test]
+fn r4_p1_3_hunk_boundary_multiline_raw_abi_and_cargo_ffi_deps() {
+    let unsafe_diffs = [
+        // Real unified diff whose hunk starts inside a pre-hunk multiline string closed on context
+        "diff --git a/src/lib.rs b/src/lib.rs\n\
+         --- a/src/lib.rs\n\
+         +++ b/src/lib.rs\n\
+         @@ -10,4 +10,6 @@\n\
+          still inside multiline string\n\
+          \";\n\
+         +unsafe { core::ptr::read(p); }\n",
+        // Added line closes pre-hunk multiline string, followed by unsafe
+        "diff --git a/src/lib.rs b/src/lib.rs\n\
+         @@ -10,2 +10,5 @@\n\
+         +    closing_pre_hunk\";\n\
+         +unsafe { raw(); }\n",
+        // Added line closes pre-hunk multiline string AND a later line opens a new multiline string
+        "diff --git a/src/lib.rs b/src/lib.rs\n\
+         @@ -10,2 +10,6 @@\n\
+         +    closing_pre_hunk\";\n\
+         +unsafe { raw(); }\n\
+         +let next_multi = \"continues_after_hunk\n",
+        // Raw ABI literals
+        "diff --git a/src/ffi.rs b/src/ffi.rs\n@@ -1,1 +1,2 @@\n+extern r\"C\" fn c_abi() {}\n",
+        "diff --git a/src/ffi.rs b/src/ffi.rs\n@@ -1,1 +1,2 @@\n+extern r#\"system\"# fn win_abi() {}\n",
+        // Cargo.toml FFI dependency addition
+        "diff --git a/Cargo.toml b/Cargo.toml\n@@ -10,2 +10,3 @@\n+windows-sys = { version = \"0.59\" }\n",
+    ];
+    for diff in unsafe_diffs {
+        let pr = extract_pr_v1_offline(diff).expect("pr parse");
+        assert!(pr.uses_unsafe_ffi, "must detect unsafe/FFI in:\n{diff}");
+    }
+
+    let safe_diffs = [
+        // String literal mentioning "unsafe ffi" inside a .rs diff
+        "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,1 +1,2 @@\n+let msg = \"unsafe ffi\";\n",
+        // Legitimate multiline raw string inside a .rs hunk
+        "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,1 +1,4 @@\n+let r = r#\"unsafe {\n+    raw();\n+}\"#;\n",
+    ];
+    for diff in safe_diffs {
+        let pr = extract_pr_v1_offline(diff).expect("pr parse");
+        assert!(!pr.uses_unsafe_ffi, "must NOT false-positive on:\n{diff}");
+    }
+}
+
+#[test]
+fn r4_p2_1_warning_source_snippet_with_marker_is_clean_while_failure_notes_fail_closed() {
+    let benign_warning_log = "\
+warning: unused variable: `msg`
+  --> src/lib.rs:12:9
+   |
+12 |     let msg = \"linker failed\";
+   |         ^^^ help: if this is intentional, prefix it with an underscore: `_msg`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.42s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+    let clean = extract_failure_v1_offline(benign_warning_log)
+        .expect("warning snippet containing 'linker failed' in a green build must stay clean");
+    assert!(clean.is_all_null(), "expected all-null clean: {clean:?}");
+
+    for real_failure in [
+        "| linker failed\n",
+        "warning: unused variable: `x`\n  --> src/lib.rs:10:9\n| linker failed\n",
+        "warning: unused variable: `x`\n  --> src/lib.rs:10:9\n= note: undefined reference to `foo`\n",
+    ] {
+        assert!(
+            extract_failure_v1_offline(real_failure).is_err(),
+            "real failure note MUST still fail closed:\n{real_failure}"
+        );
+    }
 }

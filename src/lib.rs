@@ -22,6 +22,7 @@ pub mod route;
 pub mod route_catalog;
 pub mod route_offline;
 pub mod route_types;
+mod rust_diff_lexer;
 pub mod secret;
 pub mod types;
 mod wire;

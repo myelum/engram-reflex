@@ -1,18 +1,10 @@
 //! Deterministic zero-egress Rust extractor for `pr.v1` diffs and PR summaries.
-//!
-//! Uses a stateful cross-line Rust code tokenizer for `uses_unsafe_ffi` (P1-3):
-//! - Tracks persistent nested `/* /* */ */` block comments, `"..."` / `b"..."` / `c"..."`
-//!   escaped strings, `r#"..."#` / `br#"..."#` raw strings, and char/byte literals across
-//!   lines within each diff hunk.
-//! - Emits only real code tokens (never scanning string or comment contents as code),
-//!   detecting `unsafe\n{`, `unsafe /* comment */ fn`, `unsafe\nimpl`, `unsafe\ntrait`,
-//!   `unsafe\nextern`, `extern "C"`, and FFI symbols without false positives on strings
-//!   or identifiers like `my_unsafe_fn`.
 
 use std::collections::BTreeSet;
 
 use crate::extract_offline::strip_ansi;
 use crate::extract_schema::PrV1;
+use crate::rust_diff_lexer::{RustDiffLexer, StringMode};
 
 /// Deterministic `<5ms` Rust extractor for `pr.v1` diffs and PR summaries.
 pub fn extract_pr_v1_offline(raw: &str) -> Result<PrV1, String> {
@@ -44,322 +36,152 @@ fn extract_touched_crates(text: &str) -> Vec<String> {
     crates.into_iter().collect()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StringMode {
-    Normal { capture_abi: bool },
-    Raw(usize),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PrevToken {
-    None,
-    Unsafe,
-    Extern,
-    AttrOpen,
-}
-
-struct RustDiffLexer {
-    block_comment_depth: usize,
-    string_mode: Option<StringMode>,
-    abi_buf: String,
-    prev: PrevToken,
-}
-
-impl RustDiffLexer {
-    fn new() -> Self {
-        Self {
-            block_comment_depth: 0,
-            string_mode: None,
-            abi_buf: String::new(),
-            prev: PrevToken::None,
-        }
+/// Detect FFI crate additions in `Cargo.toml` dependency lines (stripping `#` comments).
+fn is_cargo_toml_ffi_dep_line(line: &str) -> bool {
+    let without_comment = line.split('#').next().unwrap_or(line).trim();
+    if without_comment.is_empty() {
+        return false;
     }
-
-    fn reset(&mut self) {
-        self.block_comment_depth = 0;
-        self.string_mode = None;
-        self.abi_buf.clear();
-        self.prev = PrevToken::None;
-    }
-
-    /// Lex one source line, returning `true` as soon as unsafe or FFI code is observed.
-    fn lex_line(&mut self, line: &str) -> bool {
-        let b = line.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            if let Some(mode) = self.string_mode {
-                if self.advance_in_string(b, &mut i, mode) {
-                    return true;
-                }
-                continue;
-            }
-            if self.block_comment_depth > 0 {
-                self.advance_in_block_comment(b, &mut i);
-                continue;
-            }
-            if b[i].is_ascii_whitespace() {
-                i += 1;
-                continue;
-            }
-            if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
-                break;
-            }
-            if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
-                self.block_comment_depth = 1;
-                i += 2;
-                continue;
-            }
-            if let Some((hashes, after_open)) = match_raw_string_open(b, i) {
-                self.prev = PrevToken::None;
-                self.string_mode = Some(StringMode::Raw(hashes));
-                i = after_open;
-                continue;
-            }
-            if let Some(after_open) = match_prefixed_normal_string_open(b, i) {
-                self.prev = PrevToken::None;
-                self.string_mode = Some(StringMode::Normal { capture_abi: false });
-                i = after_open;
-                continue;
-            }
-            if b[i] == b'"' {
-                let capture_abi = self.prev == PrevToken::Extern;
-                self.prev = PrevToken::None;
-                self.abi_buf.clear();
-                self.string_mode = Some(StringMode::Normal { capture_abi });
-                i += 1;
-                continue;
-            }
-            if let Some(after_char) = match_char_or_byte_literal(b, i) {
-                self.prev = PrevToken::None;
-                i = after_char;
-                continue;
-            }
-            if i + 1 < b.len() && b[i] == b'#' && b[i + 1] == b'[' {
-                self.prev = PrevToken::AttrOpen;
-                i += 2;
-                continue;
-            }
-            if b[i] == b'{' {
-                if matches!(self.prev, PrevToken::Unsafe | PrevToken::Extern) {
-                    return true;
-                }
-                self.prev = PrevToken::None;
-                i += 1;
-                continue;
-            }
-            if is_ident_start(b[i]) {
-                let start = i;
-                i += 1;
-                while i < b.len() && is_ident_byte(b[i]) {
-                    i += 1;
-                }
-                if self.handle_ident(&line[start..i]) {
-                    return true;
-                }
-                continue;
-            }
-            self.prev = PrevToken::None;
-            i += 1;
-        }
-        false
-    }
-
-    fn advance_in_string(&mut self, b: &[u8], i: &mut usize, mode: StringMode) -> bool {
-        match mode {
-            StringMode::Normal { capture_abi } => {
-                while *i < b.len() {
-                    if b[*i] == b'\\' && *i + 1 < b.len() {
-                        *i += 2;
-                        continue;
-                    }
-                    if b[*i] == b'"' {
-                        *i += 1;
-                        self.string_mode = None;
-                        if capture_abi && is_ffi_abi(&self.abi_buf) {
-                            return true;
-                        }
-                        return false;
-                    }
-                    if capture_abi && self.abi_buf.len() < 32 {
-                        self.abi_buf.push(b[*i] as char);
-                    }
-                    *i += 1;
-                }
-                false
-            }
-            StringMode::Raw(hashes) => {
-                while *i < b.len() {
-                    if b[*i] == b'"' {
-                        let mut matched = 0;
-                        while matched < hashes
-                            && *i + 1 + matched < b.len()
-                            && b[*i + 1 + matched] == b'#'
-                        {
-                            matched += 1;
-                        }
-                        if matched == hashes {
-                            *i += 1 + hashes;
-                            self.string_mode = None;
-                            return false;
-                        }
-                    }
-                    *i += 1;
-                }
-                false
+    let lower = without_comment.to_ascii_lowercase();
+    const FFI_DEPS: [&str; 7] = [
+        "windows-sys",
+        "windows_sys",
+        "winapi",
+        "libc",
+        "bindgen",
+        "cxx",
+        "cc",
+    ];
+    for dep in FFI_DEPS {
+        if let Some(rest) = lower.strip_prefix(dep) {
+            let trimmed = rest.trim_start();
+            if trimmed.starts_with('=') || trimmed.starts_with('.') {
+                return true;
             }
         }
     }
-
-    fn advance_in_block_comment(&mut self, b: &[u8], i: &mut usize) {
-        while *i < b.len() && self.block_comment_depth > 0 {
-            if *i + 1 < b.len() && b[*i] == b'/' && b[*i + 1] == b'*' {
-                self.block_comment_depth += 1;
-                *i += 2;
-            } else if *i + 1 < b.len() && b[*i] == b'*' && b[*i + 1] == b'/' {
-                self.block_comment_depth -= 1;
-                *i += 2;
-            } else {
-                *i += 1;
-            }
-        }
-    }
-
-    fn handle_ident(&mut self, ident: &str) -> bool {
-        if self.prev == PrevToken::Unsafe && matches!(ident, "fn" | "impl" | "trait" | "extern") {
-            return true;
-        }
-        if self.prev == PrevToken::AttrOpen && ident == "link" {
-            return true;
-        }
-        if is_ffi_ident(ident) {
-            return true;
-        }
-        self.prev = match ident {
-            "unsafe" => PrevToken::Unsafe,
-            "extern" => PrevToken::Extern,
-            _ => PrevToken::None,
-        };
-        false
-    }
-}
-
-fn match_raw_string_open(b: &[u8], i: usize) -> Option<(usize, usize)> {
-    let prefix_len = if b[i] == b'r' {
-        1
-    } else if i + 1 < b.len() && matches!(b[i], b'b' | b'c') && b[i + 1] == b'r' {
-        2
-    } else {
-        return None;
-    };
-    if i > 0 && is_ident_byte(b[i - 1]) {
-        return None;
-    }
-    let mut j = i + prefix_len;
-    let mut hashes = 0usize;
-    while j < b.len() && b[j] == b'#' {
-        hashes += 1;
-        j += 1;
-    }
-    (j < b.len() && b[j] == b'"').then_some((hashes, j + 1))
-}
-
-fn match_prefixed_normal_string_open(b: &[u8], i: usize) -> Option<usize> {
-    if i + 1 < b.len()
-        && matches!(b[i], b'b' | b'c')
-        && b[i + 1] == b'"'
-        && (i == 0 || !is_ident_byte(b[i - 1]))
-    {
-        return Some(i + 2);
-    }
-    None
-}
-
-fn match_char_or_byte_literal(b: &[u8], i: usize) -> Option<usize> {
-    let quote_pos = if b[i] == b'\'' {
-        i
-    } else if i + 1 < b.len()
-        && b[i] == b'b'
-        && b[i + 1] == b'\''
-        && (i == 0 || !is_ident_byte(b[i - 1]))
-    {
-        i + 1
-    } else {
-        return None;
-    };
-    if quote_pos + 2 < b.len() && b[quote_pos + 1] != b'\\' && b[quote_pos + 2] == b'\'' {
-        return Some(quote_pos + 3);
-    }
-    if quote_pos + 3 < b.len() && b[quote_pos + 1] == b'\\' {
-        // Handle `'\''`, `'\n'`, `'\x7f'`, `'\u{1234}'`
-        let mut j = quote_pos + 2;
-        while j < b.len() && j <= quote_pos + 12 {
-            if b[j] == b'\'' {
-                return Some(j + 1);
-            }
-            j += 1;
-        }
-    }
-    None
-}
-
-fn is_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_'
-}
-
-fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-fn is_ffi_abi(abi: &str) -> bool {
-    let lower = abi.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "c" | "c-unwind" | "system" | "system-unwind" | "stdcall" | "win64" | "sysv64"
-    )
-}
-
-fn is_ffi_ident(ident: &str) -> bool {
-    let lower = ident.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "windows_sys"
-            | "winapi"
-            | "libc"
-            | "win32"
-            | "filerenameinfoex"
-            | "setfileinformationbyhandle"
-            | "createfilew"
-    )
+    false
 }
 
 fn detect_unsafe_ffi(text: &str) -> bool {
     let mut lexer = RustDiffLexer::new();
+    let mut in_unified_hunk = false;
+    let mut in_cargo_toml = false;
+    let mut in_rust_file = false;
+    let mut hunk_added_lines: Vec<&str> = Vec::new();
+
     for raw_line in text.lines() {
-        if raw_line.starts_with("diff --git ")
-            || raw_line.starts_with("+++ ")
-            || raw_line.starts_with("--- ")
-            || raw_line.starts_with("@@ ")
-        {
-            lexer.reset();
+        if raw_line.starts_with("diff --git ") || raw_line.starts_with("+++ ") {
+            if flush_unclosed_hunk(&mut lexer, &mut hunk_added_lines) {
+                return true;
+            }
+            in_unified_hunk = false;
+            let lower = raw_line.to_ascii_lowercase();
+            in_cargo_toml = lower.ends_with("cargo.toml");
+            in_rust_file = lower.ends_with(".rs");
             continue;
         }
-        // Skip deleted diff lines (keeping bulleted summary lines like `- Updated ...`).
+        if raw_line.starts_with("--- ") {
+            continue;
+        }
+        if raw_line.starts_with("@@ ") {
+            if flush_unclosed_hunk(&mut lexer, &mut hunk_added_lines) {
+                return true;
+            }
+            in_unified_hunk = true;
+            continue;
+        }
+
+        // Inside a unified diff hunk, only scan added `+` lines so context lines closing
+        // pre-hunk multiline literals cannot invert string state onto added code (P1-3).
+        if in_unified_hunk {
+            let Some(added) = raw_line.strip_prefix('+') else {
+                continue;
+            };
+            if in_cargo_toml {
+                if is_cargo_toml_ffi_dep_line(added) {
+                    return true;
+                }
+                continue;
+            }
+            hunk_added_lines.push(added);
+            if lexer.lex_line(added) {
+                return true;
+            }
+            continue;
+        }
+
+        // Outside unified diff hunks (e.g. raw snippets or PR summaries):
         if raw_line.starts_with('-') && !raw_line.starts_with("- ") {
             continue;
         }
-        let code_line = raw_line.strip_prefix('+').unwrap_or(raw_line);
-        if lexer.lex_line(code_line) {
+        let line = raw_line.strip_prefix('+').unwrap_or(raw_line);
+        if is_cargo_toml_ffi_dep_line(line) || lexer.lex_line(line) {
             return true;
         }
-        let lower = code_line.to_ascii_lowercase();
-        if lower.contains("unsafe ffi")
-            && !lower.contains("no unsafe")
-            && !lower.contains("zero unsafe")
-        {
-            return true;
+        if !in_rust_file {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("unsafe ffi")
+                && !lower.contains("no unsafe")
+                && !lower.contains("zero unsafe")
+            {
+                return true;
+            }
         }
     }
+    flush_unclosed_hunk(&mut lexer, &mut hunk_added_lines)
+}
+
+/// If a hunk ended with an unclosed string OR began with an added line closing a pre-hunk
+/// multiline literal (even if a later added line opened a new multiline literal), rescan
+/// added lines conservatively so an unmatched delimiter can never hide subsequent `unsafe`.
+fn flush_unclosed_hunk(lexer: &mut RustDiffLexer, hunk_added_lines: &mut Vec<&str>) -> bool {
+    let had_unclosed_string = lexer.string_mode.is_some();
+    lexer.reset();
+    let closer_tail = hunk_added_lines
+        .first()
+        .and_then(|first| pre_hunk_closer_tail(first));
+    if had_unclosed_string || closer_tail.is_some() {
+        let mut recovery = RustDiffLexer::new();
+        let start_idx = if let Some(tail) = closer_tail {
+            if recovery.lex_line(tail) {
+                return true;
+            }
+            if recovery.string_mode.is_some() {
+                recovery.reset();
+            }
+            1
+        } else {
+            0
+        };
+        for &added in &hunk_added_lines[start_idx..] {
+            if recovery.lex_line(added) {
+                return true;
+            }
+            if recovery.string_mode.is_some() {
+                recovery.reset();
+            }
+        }
+    }
+    hunk_added_lines.clear();
     false
+}
+
+fn pre_hunk_closer_tail(line: &str) -> Option<&str> {
+    let mut probe = RustDiffLexer::new();
+    if probe.lex_line(line) || !matches!(probe.string_mode, Some(StringMode::Normal { .. })) {
+        return None;
+    }
+    let last_quote = line.rfind('"')?;
+    let tail = line[last_quote + 1..].trim_start_matches('#').trim();
+    let looks_like_closer = tail.starts_with(';')
+        || tail.starts_with(',')
+        || tail.starts_with(')')
+        || tail.starts_with(']')
+        || tail.starts_with('}')
+        || tail.starts_with('.')
+        || tail.starts_with("//");
+    looks_like_closer.then_some(tail)
 }
 
 fn detect_windows_requirement(text: &str) -> bool {
@@ -392,7 +214,6 @@ fn detect_windows_requirement(text: &str) -> bool {
 }
 
 fn detect_breaking_api_change(text: &str) -> bool {
-    // Check actual diff removal of public items FIRST so prose/comments cannot hide a break.
     for line in text.lines() {
         if let Some(removed) = line.strip_prefix('-')
             && !removed.starts_with('-')
