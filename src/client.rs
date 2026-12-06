@@ -13,7 +13,7 @@ use crate::egress::{check_no_egress_sentinel, validate_base_url_with_policy};
 use crate::param_profiles::derive_chat_completions_url;
 use crate::secret::{SecretString, expand_tilde_path, redact_secrets};
 use crate::types::{DecisionRequest, DecisionResponse, normalize_questions};
-use crate::wire::{build_input_content, extract_error_message_redacted, parse_success};
+use crate::wire::{build_input_content, format_http_error_diagnostic, parse_success};
 
 /// OpenRouter Decisions API endpoint.
 pub const OPENROUTER_URL: &str = "https://openrouter.ai/api/alpha/decisions";
@@ -431,7 +431,7 @@ impl Client {
         if !(200..300).contains(&status) {
             return Err(ExecuteErr::Http {
                 status,
-                message: extract_error_message_redacted(status, &raw_bytes, &[&api_key]),
+                message: format_http_error_diagnostic(status),
             });
         }
         parse_success(provider, model, elapsed_ms, &raw_bytes).map_err(ExecuteErr::Other)

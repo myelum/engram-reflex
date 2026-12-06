@@ -7,10 +7,18 @@ use serde_json::Value;
 
 use crate::config::Provider;
 use crate::media::{ContentBlock, build_media_block};
-use crate::secret::{SecretString, redact_secrets};
 use crate::types::{Answer, AnswerValue, DecisionRequest, DecisionResponse, Question};
 
-const MAX_ERROR_SNIPPET_CHARS: usize = 300;
+const KNOWN_BLOCK_REASONS: [&str; 8] = [
+    "SAFETY",
+    "OTHER",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "IMAGE_SAFETY",
+    "RECITATION",
+    "SPII",
+    "MALFORMED_FUNCTION_CALL",
+];
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -52,37 +60,25 @@ pub(crate) fn build_input_content(req: &DecisionRequest) -> Result<WireInput, St
     Ok(WireInput::Blocks(blocks))
 }
 
-/// Extract a safe, secret-redacted diagnostic message from an upstream HTTP error body.
+/// Format a strictly generic, fixed-format diagnostic for an upstream non-2xx HTTP status.
 ///
-/// Only extracts decoded strings from recognized JSON error fields (`error.message`,
-/// `error` string, or `message`), scrubbing all loaded secrets *before* truncating so
-/// credentials straddling the truncation boundary can never leak. Unrecognized or raw
-/// non-JSON bodies never echo raw bytes (P1-2).
-pub(crate) fn extract_error_message_redacted(
-    status: u16,
-    raw_bytes: &[u8],
-    secrets: &[&SecretString],
-) -> String {
-    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(raw_bytes) {
-        let decoded = map
-            .get("error")
-            .and_then(|err_val| {
-                err_val
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .or_else(|| err_val.as_str())
-            })
-            .or_else(|| map.get("message").and_then(Value::as_str));
-
-        if let Some(msg) = decoded
-            && !msg.trim().is_empty()
-        {
-            let scrubbed = redact_secrets(msg, secrets);
-            let truncated = truncate_chars(&scrubbed, MAX_ERROR_SNIPPET_CHARS);
-            return format!("HTTP {status}: {truncated}");
-        }
-    }
-    format!("HTTP {status}: upstream returned unrecognized error body")
+/// Never includes raw, truncated, or JSON-decoded provider response body text so
+/// full, partial, or multiply-encoded credential echoes can never leak (P1-2).
+pub(crate) fn format_http_error_diagnostic(status: u16) -> String {
+    let category = match status {
+        300..=399 => "unexpected redirect",
+        400 => "bad request",
+        401 => "unauthorized",
+        403 => "forbidden",
+        404 => "not found",
+        408 => "request timeout",
+        422 => "unprocessable entity",
+        429 => "rate limited",
+        402 | 405..=407 | 409..=421 | 423..=428 | 430..=499 => "client error",
+        500..=599 => "server error",
+        _ => "upstream error",
+    };
+    format!("provider returned HTTP {status} ({category})")
 }
 
 pub(crate) fn parse_success(
@@ -92,7 +88,7 @@ pub(crate) fn parse_success(
     raw_bytes: &[u8],
 ) -> Result<DecisionResponse, String> {
     let body: Value = serde_json::from_slice(raw_bytes)
-        .map_err(|err| format!("failed to parse provider response JSON: {err}"))?;
+        .map_err(|_| "provider returned invalid JSON response".to_owned())?;
     let Some(obj) = body.as_object() else {
         return Err("response payload is not a JSON object".to_owned());
     };
@@ -100,16 +96,10 @@ pub(crate) fn parse_success(
         && let Some(reason) = feedback.get("block_reason").and_then(Value::as_str)
         && !reason.is_empty()
     {
-        let detail = feedback
-            .get("block_reason_message")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let msg = if detail.is_empty() {
-            format!("input blocked ({reason})")
-        } else {
-            format!("input blocked ({reason}): {detail}")
-        };
-        return Err(msg);
+        if let Some(&known) = KNOWN_BLOCK_REASONS.iter().find(|&&r| r == reason) {
+            return Err(format!("input blocked ({known})"));
+        }
+        return Err("input blocked by provider".to_owned());
     }
     let Some(raw_answers) = obj.get("answers").and_then(Value::as_object) else {
         return Err("response contained no answers".to_owned());
@@ -161,7 +151,7 @@ fn normalize_answer(raw: &Value) -> Result<Answer, String> {
     match kind {
         "noul" => normalize_noul(obj),
         "choice" | "score" => normalize_choice_or_score(kind, obj),
-        other => Err(format!("unknown answer type: {other:?}")),
+        _ => Err("provider response contained unknown answer type".to_owned()),
     }
 }
 
@@ -248,11 +238,4 @@ fn parse_legend(val: Option<&Value>) -> Option<BTreeMap<String, String>> {
         out.insert(k.clone(), text);
     }
     Some(out)
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> &str {
-    match text.char_indices().nth(max_chars) {
-        Some((idx, _)) => &text[..idx],
-        None => text,
-    }
 }

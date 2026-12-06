@@ -75,9 +75,9 @@ pub fn route_atom(
     validate_brief(brief)?;
     let loaded_pb =
         load_playbooks_checked(opts.manifest_path.as_deref(), opts.playbooks_dir.as_deref())?;
-    let (roles, roles_offline) = load_roles_checked(opts.roles_path.as_deref())?;
+    let roles = load_roles_checked(opts.roles_path.as_deref())?;
     let mut effective_opts = opts.clone();
-    if loaded_pb.offline_reason.is_some() || roles_offline.is_some() {
+    if loaded_pb.offline_reason.is_some() || roles.no_egress_reason.is_some() {
         effective_opts.offline = true;
     }
     route_with_catalogs(
@@ -106,8 +106,12 @@ pub fn route_with_catalogs(
         .unwrap_or(MAX_SELECTED_PLAYBOOKS)
         .min(MAX_SELECTED_PLAYBOOKS);
     let min_score = opts.min_score.unwrap_or(DEFAULT_ROUTE_MIN_SCORE);
-    let is_offline =
-        client.is_offline() || opts.offline || check_route_options_no_egress(opts).is_some();
+    let catalog_offline = playbooks.iter().any(|pb| pb.no_egress_reason.is_some())
+        || roles.no_egress_reason.is_some();
+    let is_offline = client.is_offline()
+        || opts.offline
+        || catalog_offline
+        || check_route_options_no_egress(opts).is_some();
 
     let risk_flags = detect_deterministic_risk_flags(brief, &opts.paths, opts.role.as_deref());
 

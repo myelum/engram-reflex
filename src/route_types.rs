@@ -65,6 +65,9 @@ pub struct PlaybookSpec {
     pub tags: Vec<String>,
     #[serde(default)]
     pub globs: Vec<String>,
+    /// Preserved zero-egress sentinel reason discovered when loading this catalog (P1-1).
+    #[serde(skip)]
+    pub no_egress_reason: Option<String>,
 }
 
 /// Per-playbook relevance score (`0.0..=3.0`) emitted for observability.
@@ -131,6 +134,9 @@ pub struct RolesCatalog {
     /// Distinguishes an absent default roles file from a loaded catalog.
     #[serde(skip)]
     pub absent: bool,
+    /// Preserved zero-egress sentinel reason discovered when loading this catalog (P1-1).
+    #[serde(skip)]
+    pub no_egress_reason: Option<String>,
 }
 
 impl RolesCatalog {
@@ -140,6 +146,7 @@ impl RolesCatalog {
             roles: BTreeMap::new(),
             aliases: BTreeMap::new(),
             absent: true,
+            no_egress_reason: None,
         }
     }
 

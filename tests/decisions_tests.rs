@@ -508,8 +508,11 @@ fn secret_redaction_in_http_error_responses() {
 
     assert!(!res.ok);
     let err = res.error.as_deref().unwrap_or("");
+    assert!(err.contains("HTTP 401"), "expected status code: {err}");
     assert!(!err.contains(secret));
-    assert!(err.contains("[REDACTED]"));
+    assert!(!err.contains(&secret[..8]));
+    assert!(!err.contains(&secret[secret.len() - 8..]));
+    assert!(!err.contains("invalid bearer"));
 }
 
 #[test]

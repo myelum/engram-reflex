@@ -88,14 +88,15 @@ pub fn extract_failure_v1_offline(raw: &str) -> Result<FailureV1, String> {
             saw_test_attr_in_error = false;
             continue;
         }
+        if in_warning_block && is_warning_source_snippet_line(trimmed) {
+            // Quoted source lines (e.g. `12 | let msg = "panicked at";`) and caret underlines
+            // inside an active rustc warning block are not failure diagnostics (P2-1).
+            continue;
+        }
         if is_error_or_failure_header(trimmed) {
             in_error_block = true;
             in_warning_block = false;
             saw_failure_evidence = true;
-        } else if in_warning_block && is_warning_source_snippet_line(trimmed) {
-            // Quoted source lines (e.g. `12 | let s = "linker failed";`) and caret underlines
-            // inside an active rustc warning block are not failure diagnostics (P2-1).
-            continue;
         } else if has_unresolved_failure_evidence(trimmed) {
             // Detect real failure markers regardless of warning-block state or prefixes
             // like `| linker failed` or `= note: undefined reference to ...` (P1-4).

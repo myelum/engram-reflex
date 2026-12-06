@@ -2,9 +2,19 @@
 
 use std::collections::BTreeSet;
 
+use crate::cargo_ffi_scan::{is_cargo_lock_ffi_line, is_cargo_toml_ffi_dep_line};
 use crate::extract_offline::strip_ansi;
 use crate::extract_schema::PrV1;
-use crate::rust_diff_lexer::{RustDiffLexer, StringMode};
+use crate::rust_diff_lexer::{InitialLexState, RustDiffLexer};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffFileKind {
+    Unknown,
+    Rust,
+    CargoToml,
+    CargoLock,
+    Other,
+}
 
 /// Deterministic `<5ms` Rust extractor for `pr.v1` diffs and PR summaries.
 pub fn extract_pr_v1_offline(raw: &str) -> Result<PrV1, String> {
@@ -36,77 +46,98 @@ fn extract_touched_crates(text: &str) -> Vec<String> {
     crates.into_iter().collect()
 }
 
-/// Detect FFI crate additions in `Cargo.toml` dependency lines (stripping `#` comments).
-fn is_cargo_toml_ffi_dep_line(line: &str) -> bool {
-    let without_comment = line.split('#').next().unwrap_or(line).trim();
-    if without_comment.is_empty() {
-        return false;
-    }
-    let lower = without_comment.to_ascii_lowercase();
-    const FFI_DEPS: [&str; 7] = [
-        "windows-sys",
-        "windows_sys",
-        "winapi",
-        "libc",
-        "bindgen",
-        "cxx",
-        "cc",
-    ];
-    for dep in FFI_DEPS {
-        if let Some(rest) = lower.strip_prefix(dep) {
-            let trimmed = rest.trim_start();
-            if trimmed.starts_with('=') || trimmed.starts_with('.') {
-                return true;
-            }
+fn parse_diff_file_kind(raw_line: &str) -> Option<DiffFileKind> {
+    let raw_path = if let Some(rest) = raw_line.strip_prefix("+++ ") {
+        let candidate = rest.split('\t').next().unwrap_or(rest).trim();
+        if candidate == "/dev/null" {
+            return None;
         }
+        candidate.strip_prefix("b/").unwrap_or(candidate)
+    } else {
+        let rest = raw_line.strip_prefix("diff --git ")?;
+        let candidate = rest
+            .split(" b/")
+            .nth(1)
+            .or_else(|| rest.split_whitespace().last())
+            .unwrap_or("")
+            .trim();
+        candidate.strip_prefix("b/").unwrap_or(candidate)
+    };
+    let lower = raw_path.to_ascii_lowercase().replace('\\', "/");
+    if lower == "cargo.toml" || lower.ends_with("/cargo.toml") {
+        Some(DiffFileKind::CargoToml)
+    } else if lower == "cargo.lock" || lower.ends_with("/cargo.lock") {
+        Some(DiffFileKind::CargoLock)
+    } else if lower.ends_with(".rs") {
+        Some(DiffFileKind::Rust)
+    } else {
+        Some(DiffFileKind::Other)
     }
-    false
+}
+
+fn parse_hunk_new_start(header: &str) -> Option<usize> {
+    let plus_pos = header.find('+')?;
+    let rest = &header[plus_pos + 1..];
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0)
+        .then(|| rest[..digits].parse::<usize>().ok())
+        .flatten()
 }
 
 fn detect_unsafe_ffi(text: &str) -> bool {
-    let mut lexer = RustDiffLexer::new();
+    let mut raw_lexer = RustDiffLexer::new();
     let mut in_unified_hunk = false;
-    let mut in_cargo_toml = false;
-    let mut in_rust_file = false;
-    let mut hunk_added_lines: Vec<&str> = Vec::new();
+    let mut hunk_starts_at_line_one = false;
+    let mut file_kind = DiffFileKind::Unknown;
+    let mut hunk_post_lines: Vec<(bool, &str)> = Vec::new();
 
     for raw_line in text.lines() {
         if raw_line.starts_with("diff --git ") || raw_line.starts_with("+++ ") {
-            if flush_unclosed_hunk(&mut lexer, &mut hunk_added_lines) {
+            if flush_rust_hunk(&mut hunk_post_lines, hunk_starts_at_line_one) {
                 return true;
             }
             in_unified_hunk = false;
-            let lower = raw_line.to_ascii_lowercase();
-            in_cargo_toml = lower.ends_with("cargo.toml");
-            in_rust_file = lower.ends_with(".rs");
+            raw_lexer = RustDiffLexer::new();
+            if let Some(kind) = parse_diff_file_kind(raw_line) {
+                file_kind = kind;
+            }
             continue;
         }
         if raw_line.starts_with("--- ") {
             continue;
         }
         if raw_line.starts_with("@@ ") {
-            if flush_unclosed_hunk(&mut lexer, &mut hunk_added_lines) {
+            if flush_rust_hunk(&mut hunk_post_lines, hunk_starts_at_line_one) {
                 return true;
             }
             in_unified_hunk = true;
+            hunk_starts_at_line_one = parse_hunk_new_start(raw_line) == Some(1);
             continue;
         }
 
-        // Inside a unified diff hunk, only scan added `+` lines so context lines closing
-        // pre-hunk multiline literals cannot invert string state onto added code (P1-3).
         if in_unified_hunk {
-            let Some(added) = raw_line.strip_prefix('+') else {
-                continue;
-            };
-            if in_cargo_toml {
-                if is_cargo_toml_ffi_dep_line(added) {
-                    return true;
+            match file_kind {
+                DiffFileKind::CargoToml => {
+                    if let Some(added) = raw_line.strip_prefix('+')
+                        && is_cargo_toml_ffi_dep_line(added)
+                    {
+                        return true;
+                    }
                 }
-                continue;
-            }
-            hunk_added_lines.push(added);
-            if lexer.lex_line(added) {
-                return true;
+                DiffFileKind::CargoLock => {
+                    if let Some(added) = raw_line.strip_prefix('+')
+                        && is_cargo_lock_ffi_line(added)
+                    {
+                        return true;
+                    }
+                }
+                DiffFileKind::Rust | DiffFileKind::Unknown | DiffFileKind::Other => {
+                    if let Some(added) = raw_line.strip_prefix('+') {
+                        hunk_post_lines.push((true, added));
+                    } else if let Some(ctx) = raw_line.strip_prefix(' ') {
+                        hunk_post_lines.push((false, ctx));
+                    }
+                }
             }
             continue;
         }
@@ -116,10 +147,10 @@ fn detect_unsafe_ffi(text: &str) -> bool {
             continue;
         }
         let line = raw_line.strip_prefix('+').unwrap_or(raw_line);
-        if is_cargo_toml_ffi_dep_line(line) || lexer.lex_line(line) {
+        if is_cargo_toml_ffi_dep_line(line) || raw_lexer.lex_line(line) {
             return true;
         }
-        if !in_rust_file {
+        if file_kind != DiffFileKind::Rust {
             let lower = line.to_ascii_lowercase();
             if lower.contains("unsafe ffi")
                 && !lower.contains("no unsafe")
@@ -129,59 +160,74 @@ fn detect_unsafe_ffi(text: &str) -> bool {
             }
         }
     }
-    flush_unclosed_hunk(&mut lexer, &mut hunk_added_lines)
+    flush_rust_hunk(&mut hunk_post_lines, hunk_starts_at_line_one)
 }
 
-/// If a hunk ended with an unclosed string OR began with an added line closing a pre-hunk
-/// multiline literal (even if a later added line opened a new multiline literal), rescan
-/// added lines conservatively so an unmatched delimiter can never hide subsequent `unsafe`.
-fn flush_unclosed_hunk(lexer: &mut RustDiffLexer, hunk_added_lines: &mut Vec<&str>) -> bool {
-    let had_unclosed_string = lexer.string_mode.is_some();
-    lexer.reset();
-    let closer_tail = hunk_added_lines
-        .first()
-        .and_then(|first| pre_hunk_closer_tail(first));
-    if had_unclosed_string || closer_tail.is_some() {
-        let mut recovery = RustDiffLexer::new();
-        let start_idx = if let Some(tail) = closer_tail {
-            if recovery.lex_line(tail) {
+/// Evaluate a unified diff hunk's post-image (`' '` context + `'+'` added lines) across all
+/// syntactically plausible pre-hunk lexer states (P1-3).
+fn flush_rust_hunk(hunk_post_lines: &mut Vec<(bool, &str)>, starts_at_line_one: bool) -> bool {
+    if hunk_post_lines.is_empty() {
+        return false;
+    }
+    let candidates = collect_candidate_initial_states(hunk_post_lines, starts_at_line_one);
+    for init in candidates {
+        let mut lexer = RustDiffLexer::with_initial(init);
+        for &(is_added, line) in hunk_post_lines.iter() {
+            if lexer.lex_line_with_flag(line, is_added) {
+                hunk_post_lines.clear();
                 return true;
             }
-            if recovery.string_mode.is_some() {
-                recovery.reset();
-            }
-            1
-        } else {
-            0
-        };
-        for &added in &hunk_added_lines[start_idx..] {
-            if recovery.lex_line(added) {
-                return true;
-            }
-            if recovery.string_mode.is_some() {
-                recovery.reset();
+            if lexer.is_invalid() {
+                break;
             }
         }
     }
-    hunk_added_lines.clear();
+    hunk_post_lines.clear();
     false
 }
 
-fn pre_hunk_closer_tail(line: &str) -> Option<&str> {
-    let mut probe = RustDiffLexer::new();
-    if probe.lex_line(line) || !matches!(probe.string_mode, Some(StringMode::Normal { .. })) {
-        return None;
+fn collect_candidate_initial_states(
+    hunk_post_lines: &[(bool, &str)],
+    starts_at_line_one: bool,
+) -> Vec<InitialLexState> {
+    let mut states = vec![InitialLexState::Code];
+    if starts_at_line_one {
+        return states;
     }
-    let last_quote = line.rfind('"')?;
-    let tail = line[last_quote + 1..].trim_start_matches('#').trim();
-    let looks_like_closer = tail.starts_with(';')
-        || tail.starts_with(',')
-        || tail.starts_with(')')
-        || tail.starts_with(']')
-        || tail.starts_with('}')
-        || tail.starts_with('.')
-        || tail.starts_with("//");
-    looks_like_closer.then_some(tail)
+    let mut saw_quote = false;
+    let mut raw_hashes = BTreeSet::new();
+    let mut block_closers = 0usize;
+    for &(_, line) in hunk_post_lines {
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'"' {
+                saw_quote = true;
+                let mut hashes = 0usize;
+                while i + 1 + hashes < b.len() && b[i + 1 + hashes] == b'#' {
+                    hashes += 1;
+                }
+                if raw_hashes.len() < 16 {
+                    raw_hashes.insert(hashes);
+                }
+            } else if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                block_closers = block_closers.saturating_add(1);
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    if saw_quote {
+        states.push(InitialLexState::InNormalString);
+        for hashes in raw_hashes {
+            states.push(InitialLexState::InRawString(hashes));
+        }
+    }
+    for depth in 1..=block_closers.min(4) {
+        states.push(InitialLexState::InBlockComment(depth));
+    }
+    states
 }
 
 fn detect_windows_requirement(text: &str) -> bool {

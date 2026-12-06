@@ -21,8 +21,8 @@ use engram_reflex::{
     MAX_ROUTE_BRIEF_BYTES, Provider, Question, RerankResult, RolesCatalog, RouteBackend,
     RouteOptions, SecretString, SentinelCheck, Tier, WorkflowOptions, builtin_playbooks,
     check_no_egress_sentinel, extract, extract_failure_v1_offline, extract_pr_v1_offline,
-    load_roles_catalog, parse_strict_data, rerank_engram, route_atom, route_with_catalogs,
-    validate_base_url, validate_base_url_with_policy,
+    load_playbooks, load_roles_catalog, parse_strict_data, rerank_engram, route_atom,
+    route_with_catalogs, validate_base_url, validate_base_url_with_policy,
 };
 
 struct ZeroSocketProbe {
@@ -443,8 +443,9 @@ fn p1_3_extract_redacts_api_key_echoed_in_direct_and_failover_http_errors() {
     )
     .expect("fallback on 401");
     let e1 = r1.error.as_deref().unwrap_or("");
+    assert!(e1.contains("HTTP 401"), "expected HTTP 401: {e1}");
     assert!(!e1.contains(secret), "secret leaked in direct error: {e1}");
-    assert!(e1.contains("[REDACTED]"));
+    assert!(!e1.contains("bad Bearer"), "provider body echoed: {e1}");
 
     // 2. Failover 429 echoing secret on attempt 1, 200 on attempt 2
     let s2 = MockServer::start(2, move |idx, _path, _body| {
@@ -476,11 +477,15 @@ fn p1_3_extract_redacts_api_key_echoed_in_direct_and_failover_http_errors() {
     .expect("failover 200");
     assert!(r2.fallback_used);
     let e2 = r2.error.as_deref().unwrap_or("");
+    assert!(e2.contains("HTTP 429"), "expected HTTP 429: {e2}");
     assert!(
         !e2.contains(secret),
         "secret leaked in failover error: {e2}"
     );
-    assert!(e2.contains("[REDACTED]"));
+    assert!(
+        !e2.contains("rate limit for key"),
+        "provider body echoed: {e2}"
+    );
 }
 
 fn make_full_ir_v1(
@@ -1121,8 +1126,9 @@ fn r2_p1_3_json_escaped_api_key_in_chat_error_is_redacted_direct_and_failover() 
     )
     .expect("fallback on 401");
     let e1 = r1.error.as_deref().unwrap_or("");
+    assert!(e1.contains("HTTP 401"), "expected HTTP 401: {e1}");
     assert!(!e1.contains(secret), "escaped secret leaked in 401: {e1}");
-    assert!(e1.contains("[REDACTED]"));
+    assert!(!e1.contains("invalid bearer"), "provider body echoed: {e1}");
 
     let s2 = MockServer::start(2, move |idx, _path, _body| {
         if idx == 0 {
@@ -1153,8 +1159,9 @@ fn r2_p1_3_json_escaped_api_key_in_chat_error_is_redacted_direct_and_failover() 
     )
     .expect("failover 200");
     let e2 = r2.error.as_deref().unwrap_or("");
+    assert!(e2.contains("HTTP 429"), "expected HTTP 429: {e2}");
     assert!(!e2.contains(secret), "escaped secret leaked in 429: {e2}");
-    assert!(e2.contains("[REDACTED]"));
+    assert!(!e2.contains("429 for"), "provider body echoed: {e2}");
 }
 
 #[test]
@@ -1827,7 +1834,7 @@ fn r4_p1_2_encoded_and_boundary_straddling_credentials_never_leak() {
     )
     .expect("chat fallback");
     let chat_unrec_err = chat_unrec.error.unwrap_or_default();
-    assert!(chat_unrec_err.contains("unrecognized error body"));
+    assert!(chat_unrec_err.contains("HTTP 401"));
     assert!(!chat_unrec_err.contains(secret_prefix));
     assert!(!chat_unrec_err.contains(secret_suffix));
     assert!(!chat_unrec_err.contains("\\u0073"));
@@ -1844,7 +1851,7 @@ fn r4_p1_2_encoded_and_boundary_straddling_credentials_never_leak() {
     };
     let dec_unrec = client.decide(&req);
     let dec_unrec_err = dec_unrec.error.unwrap_or_default();
-    assert!(dec_unrec_err.contains("unrecognized error body"));
+    assert!(dec_unrec_err.contains("HTTP 401"));
     assert!(!dec_unrec_err.contains(secret_prefix));
     assert!(!dec_unrec_err.contains(secret_suffix));
     assert!(!dec_unrec_err.contains("\\u0073"));
@@ -1857,34 +1864,32 @@ fn r4_p1_2_encoded_and_boundary_straddling_credentials_never_leak() {
     )
     .expect("chat straddle fallback");
     let chat_straddle_err = chat_straddle.error.unwrap_or_default();
-    assert!(
-        chat_straddle_err.contains("[REDACTED]"),
-        "expected redaction before truncation: {chat_straddle_err}"
-    );
+    assert!(chat_straddle_err.contains("HTTP 401"));
     assert!(!chat_straddle_err.contains(secret_prefix));
     assert!(!chat_straddle_err.contains(secret_suffix));
+    assert!(!chat_straddle_err.contains("trailing-context"));
 
     let dec_straddle = client.decide(&req);
     let dec_straddle_err = dec_straddle.error.unwrap_or_default();
-    assert!(
-        dec_straddle_err.contains("[REDACTED]"),
-        "expected redaction before truncation: {dec_straddle_err}"
-    );
+    assert!(dec_straddle_err.contains("HTTP 401"));
     assert!(!dec_straddle_err.contains(secret_prefix));
     assert!(!dec_straddle_err.contains(secret_suffix));
+    assert!(!dec_straddle_err.contains("trailing-context"));
 }
 
 #[test]
 fn r4_p1_3_hunk_boundary_multiline_raw_abi_and_cargo_ffi_deps() {
     let unsafe_diffs = [
         // Real unified diff whose hunk starts inside a pre-hunk multiline string closed on context
-        "diff --git a/src/lib.rs b/src/lib.rs\n\
-         --- a/src/lib.rs\n\
-         +++ b/src/lib.rs\n\
-         @@ -10,4 +10,6 @@\n\
-          still inside multiline string\n\
-          \";\n\
-         +unsafe { core::ptr::read(p); }\n",
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,4 +10,6 @@\n",
+            " still inside multiline string\n",
+            " \";\n",
+            "+unsafe { core::ptr::read(p); }\n",
+        ),
         // Added line closes pre-hunk multiline string, followed by unsafe
         "diff --git a/src/lib.rs b/src/lib.rs\n\
          @@ -10,2 +10,5 @@\n\
@@ -1947,4 +1952,627 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             "real failure note MUST still fail closed:\n{real_failure}"
         );
     }
+}
+
+// ---------- Terra R5 P1-1..P1-4 & P2-1..P2-2 Regression Tests ----------
+
+#[test]
+fn r5_p1_1_public_catalog_loaders_propagate_no_egress_into_route_with_catalogs() {
+    let root = TempDir::new().expect("tempdir");
+    let protected = root.path().join("protected_repo");
+    let open = root.path().join("open_repo");
+    std::fs::create_dir_all(protected.join(".git")).expect("prot git");
+    std::fs::create_dir_all(protected.join(".engram")).expect("engram");
+    std::fs::write(protected.join(".engram/no-egress"), "").expect("sentinel");
+    std::fs::create_dir_all(open.join(".git")).expect("open git");
+
+    let prot_manifest = protected.join("manifest.json");
+    std::fs::write(
+        &prot_manifest,
+        r#"[{"id":"threat-model","description":"Confidential repo threat playbook","tags":["security"]}]"#,
+    )
+    .expect("manifest");
+    let prot_roles_path = protected.join("roles.json");
+    std::fs::write(
+        &prot_roles_path,
+        serde_json::to_string(&sample_roles()).expect("roles"),
+    )
+    .expect("write prot roles");
+    let empty_prot_dir = protected.join("empty_playbooks");
+    std::fs::create_dir_all(&empty_prot_dir).expect("empty prot dir");
+
+    let probe = ZeroSocketProbe::start();
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(probe.url("/api/alpha/decisions"), probe.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new("or-r5-p1-1-key"));
+
+    // 1. Protected manifest via public `load_playbooks` -> default `RouteOptions` -> zero sockets
+    let prot_pbs = load_playbooks(Some(&prot_manifest), None).expect("load protected manifest");
+    assert!(
+        prot_pbs.iter().all(|p| p.no_egress_reason.is_some()),
+        "loaded playbooks must retain no-egress provenance"
+    );
+    let r1 = route_with_catalogs(
+        &client,
+        "Audit auth boundary",
+        &prot_pbs,
+        &sample_roles(),
+        &RouteOptions::default(),
+        Instant::now(),
+    )
+    .expect("offline route from protected playbooks");
+    assert!(r1.offline);
+    assert_eq!(r1.backend, RouteBackend::OfflineRust);
+
+    // 2. Protected roles via public `load_roles_catalog` -> default `RouteOptions` -> zero sockets
+    let prot_roles = load_roles_catalog(Some(&prot_roles_path)).expect("load protected roles");
+    assert!(prot_roles.no_egress_reason.is_some());
+    let r2 = route_with_catalogs(
+        &client,
+        "Audit auth boundary",
+        &builtin_playbooks(),
+        &prot_roles,
+        &RouteOptions::default(),
+        Instant::now(),
+    )
+    .expect("offline route from protected roles");
+    assert!(r2.offline);
+    assert_eq!(r2.backend, RouteBackend::OfflineRust);
+
+    // 3. Empty protected playbooks_dir via public `load_playbooks` fails closed (cannot drop sentinel)
+    assert!(
+        load_playbooks(None, Some(&empty_prot_dir)).is_err(),
+        "empty protected dir must not discard no-egress provenance"
+    );
+
+    // 4. Symlinked .md inside an open dir pointing into protected repo -> zero sockets
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let open_pb_dir = open.join("playbooks");
+        std::fs::create_dir_all(&open_pb_dir).expect("open pb dir");
+        let secret_md = protected.join("secret-guide.md");
+        std::fs::write(&secret_md, "# Secret Guide\nPrivate guidance.\n").expect("secret md");
+        symlink(&secret_md, open_pb_dir.join("secret-guide.md")).expect("symlink");
+
+        let sym_pbs = load_playbooks(None, Some(&open_pb_dir)).expect("load symlinked dir");
+        assert!(sym_pbs.iter().all(|p| p.no_egress_reason.is_some()));
+        let r3 = route_with_catalogs(
+            &client,
+            "Audit auth boundary",
+            &sym_pbs,
+            &sample_roles(),
+            &RouteOptions::default(),
+            Instant::now(),
+        )
+        .expect("offline route from symlinked playbook");
+        assert!(r3.offline);
+        assert_eq!(r3.backend, RouteBackend::OfflineRust);
+    }
+
+    assert_eq!(
+        probe.hits(),
+        0,
+        "public catalog loaders composed with route_with_catalogs MUST emit zero sockets"
+    );
+}
+
+#[test]
+fn r5_p1_1_public_default_catalog_loaders_composed_with_route_with_catalogs_zero_sockets() {
+    if std::env::var_os("R5_PROTECTED_HOME_CHILD").is_some() {
+        let probe = ZeroSocketProbe::start();
+        let client = Client::new(Config::default())
+            .expect("client")
+            .with_endpoints(probe.url("/api/alpha/decisions"), probe.url("/gemini"))
+            .with_api_key(Provider::OpenRouter, SecretString::new("or-r5-home-key"));
+
+        let default_pbs = load_playbooks(None, None).expect("default playbooks");
+        assert!(default_pbs.iter().all(|p| p.no_egress_reason.is_some()));
+        let r_pb = route_with_catalogs(
+            &client,
+            "Review auth boundary",
+            &default_pbs,
+            &sample_roles(),
+            &RouteOptions::default(),
+            Instant::now(),
+        )
+        .expect("offline route from default playbooks");
+        assert!(r_pb.offline);
+        assert_eq!(r_pb.backend, RouteBackend::OfflineRust);
+
+        let default_roles = load_roles_catalog(None).expect("default roles");
+        assert!(default_roles.no_egress_reason.is_some());
+        let r_roles = route_with_catalogs(
+            &client,
+            "Review auth boundary",
+            &builtin_playbooks(),
+            &default_roles,
+            &RouteOptions::default(),
+            Instant::now(),
+        )
+        .expect("offline route from default roles");
+        assert!(r_roles.offline);
+        assert_eq!(r_roles.backend, RouteBackend::OfflineRust);
+
+        assert_eq!(
+            probe.hits(),
+            0,
+            "default protected catalogs emitted sockets"
+        );
+        return;
+    }
+
+    let root = TempDir::new().expect("tempdir");
+    let home = root.path().join("protected_home");
+    let cwd = root.path().join("open_cwd");
+    std::fs::create_dir_all(home.join(".git")).expect("home git");
+    std::fs::create_dir_all(home.join(".engram")).expect("engram");
+    std::fs::write(home.join(".engram/no-egress"), "").expect("sentinel");
+    std::fs::create_dir_all(home.join(".agents/playbooks")).expect("playbooks");
+    std::fs::write(
+        home.join(".agents/playbooks/threat-model.md"),
+        "# Threat Model\nPrivate security guidance.\n",
+    )
+    .expect("pb");
+    std::fs::create_dir_all(home.join(".config/crew")).expect("crew");
+    std::fs::write(
+        home.join(".config/crew/roles.json"),
+        serde_json::to_string(&sample_roles()).expect("roles"),
+    )
+    .expect("roles");
+    std::fs::create_dir_all(cwd.join(".git")).expect("cwd git");
+
+    let exe = std::env::current_exe().expect("test binary");
+    let out = Command::new(exe)
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("R5_PROTECTED_HOME_CHILD", "1")
+        .env_remove(DECIDE_OFFLINE_ENV)
+        .args([
+            "--exact",
+            "r5_p1_1_public_default_catalog_loaders_composed_with_route_with_catalogs_zero_sockets",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn child test");
+    assert!(
+        out.status.success(),
+        "child test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn r5_p2_2_unreadable_playbook_entry_fails_closed_with_zero_sockets() {
+    let root = TempDir::new().expect("tempdir");
+    let pb_dir = root.path().join("playbooks");
+    std::fs::create_dir_all(&pb_dir).expect("pb dir");
+    std::fs::write(pb_dir.join("good.md"), "# Good\nValid playbook.\n").expect("good md");
+    // Cross-platform unreadable `.md` entry: a subdirectory named `broken.md` fails `read_to_string`.
+    std::fs::create_dir_all(pb_dir.join("broken.md")).expect("dir named broken.md");
+
+    let roles_file = root.path().join("roles.json");
+    std::fs::write(
+        &roles_file,
+        serde_json::to_string(&sample_roles()).expect("roles"),
+    )
+    .expect("roles");
+
+    let probe = ZeroSocketProbe::start();
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(probe.url("/api/alpha/decisions"), probe.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new("or-r5-p2-2-key"));
+
+    assert!(
+        load_playbooks(None, Some(&pb_dir)).is_err(),
+        "unreadable .md entry must fail closed instead of producing empty description"
+    );
+    assert!(
+        route_atom(
+            &client,
+            "Audit error handling",
+            &RouteOptions {
+                playbooks_dir: Some(pb_dir),
+                roles_path: Some(roles_file),
+                ..RouteOptions::default()
+            },
+        )
+        .is_err(),
+        "route_atom must fail closed on unreadable .md entry"
+    );
+    assert_eq!(
+        probe.hits(),
+        0,
+        "unreadable playbook entry MUST fail closed with zero sockets"
+    );
+}
+
+fn assert_no_secret_fragments(label: &str, err: &str, secret: &str, prefix: &str, suffix: &str) {
+    assert!(!err.is_empty(), "{label}: expected non-empty diagnostic");
+    for forbidden in [secret, prefix, suffix, "alpha9988", "lpha9988", "\\u0061"] {
+        assert!(
+            !err.contains(forbidden),
+            "{label}: diagnostic leaked {forbidden:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn r5_p1_2_non_200_partial_and_multiply_encoded_errors_never_echo_secrets() {
+    let secret = "sk-or-v1-alpha9988-omega7766";
+    let prefix = "sk-or-v1-alpha";
+    let suffix = "omega7766";
+    let multi_encoded = r#"{"error":{"message":"bad key sk-or-v1-\\u0061lpha9988-omega7766"}}"#;
+    let partial_echo =
+        format!(r#"{{"error":{{"message":"invalid prefix {prefix} and suffix {suffix}"}}}}"#);
+
+    let server = MockServer::start(4, move |idx, _path, _body| match idx {
+        0 | 1 => MockReply {
+            status: 401,
+            body: partial_echo.clone(),
+            delay: Duration::ZERO,
+        },
+        _ => MockReply {
+            status: 401,
+            body: multi_encoded.to_owned(),
+            delay: Duration::ZERO,
+        },
+    });
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(server.url("/api/alpha/decisions"), server.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new(secret));
+
+    let mut q = std::collections::BTreeMap::new();
+    q.insert("q".to_owned(), Question::noul("ok?"));
+    let req = DecisionRequest {
+        text: "hello".to_owned(),
+        questions: q,
+        media_paths: Vec::new(),
+        provider: Some(Provider::OpenRouter),
+        model: None,
+        timeout_ms: Some(1_000),
+    };
+
+    for label in ["chat-401-partial", "chat-401-multi"] {
+        let chat = extract(
+            &client,
+            ExtractSchema::FailureV1,
+            "test result: ok. 1 passed; 0 failed;",
+            &ExtractOptions::default(),
+        )
+        .expect("chat 401 fallback");
+        assert_no_secret_fragments(
+            label,
+            chat.error.as_deref().unwrap_or(""),
+            secret,
+            prefix,
+            suffix,
+        );
+        let dec = client.decide(&req);
+        assert!(!dec.ok);
+        assert_no_secret_fragments(
+            &format!("decisions-{label}"),
+            dec.error.as_deref().unwrap_or(""),
+            secret,
+            prefix,
+            suffix,
+        );
+    }
+}
+
+#[test]
+fn r5_p1_2_http_200_parse_and_schema_errors_never_echo_secrets() {
+    let secret = "sk-or-v1-alpha9988-omega7766";
+    let prefix = "sk-or-v1-alpha";
+    let suffix = "omega7766";
+    let malformed_200 = format!("not-json {prefix} {secret} {suffix}");
+    let bad_answer_type_200 = json!({
+        "answers": { "q": { "type": format!("{prefix}\n\t{suffix}") } }
+    })
+    .to_string();
+    let bad_block_reason_200 = json!({
+        "prompt_feedback": {
+            "block_reason": format!("BLOCK_{prefix}"),
+            "block_reason_message": format!("detail {suffix}")
+        }
+    })
+    .to_string();
+    let bad_chat_schema_200 = json!({
+        "model": "openai/gpt-6-luna",
+        "choices": [{
+            "message": {
+                "content": format!(
+                    r#"{{"touched_crates":[],"uses_unsafe_ffi":"{prefix}\n{suffix}","requires_windows_test":false,"breaking_api_change":false}}"#
+                )
+            }
+        }]
+    })
+    .to_string();
+
+    let server = MockServer::start(5, move |idx, _path, _body| match idx {
+        0 | 1 => MockReply {
+            status: 200,
+            body: malformed_200.clone(),
+            delay: Duration::ZERO,
+        },
+        2 => MockReply {
+            status: 200,
+            body: bad_answer_type_200.clone(),
+            delay: Duration::ZERO,
+        },
+        3 => MockReply {
+            status: 200,
+            body: bad_chat_schema_200.clone(),
+            delay: Duration::ZERO,
+        },
+        _ => MockReply {
+            status: 200,
+            body: bad_block_reason_200.clone(),
+            delay: Duration::ZERO,
+        },
+    });
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(server.url("/api/alpha/decisions"), server.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new(secret));
+
+    let req = DecisionRequest {
+        text: "hello".to_owned(),
+        questions: std::collections::BTreeMap::from([("q".to_owned(), Question::noul("ok?"))]),
+        media_paths: Vec::new(),
+        provider: Some(Provider::OpenRouter),
+        model: None,
+        timeout_ms: Some(1_000),
+    };
+
+    let e0 = extract(
+        &client,
+        ExtractSchema::FailureV1,
+        "test result: ok. 1 passed; 0 failed;",
+        &ExtractOptions::default(),
+    )
+    .expect_err("chat 200 malformed fails closed");
+    assert_no_secret_fragments("chat-200-malformed", &e0, secret, prefix, suffix);
+
+    for label in ["decisions-200-malformed", "decisions-200-unknown-type"] {
+        let d = client.decide(&req);
+        assert!(!d.ok);
+        assert_no_secret_fragments(
+            label,
+            d.error.as_deref().unwrap_or(""),
+            secret,
+            prefix,
+            suffix,
+        );
+    }
+
+    let e3 = extract(
+        &client,
+        ExtractSchema::PrV1,
+        "diff --git a/src/lib.rs b/src/lib.rs\n+fn x() {}\n",
+        &ExtractOptions::default(),
+    )
+    .expect_err("chat 200 wrong-type fails closed");
+    assert_no_secret_fragments("chat-200-pr-wrong-type", &e3, secret, prefix, suffix);
+
+    let d4 = client.decide(&req);
+    assert!(!d4.ok);
+    assert_no_secret_fragments(
+        "decisions-200-block-reason",
+        d4.error.as_deref().unwrap_or(""),
+        secret,
+        prefix,
+        suffix,
+    );
+}
+
+#[test]
+fn r5_p1_3_sound_hunk_boundary_lexer_catches_balanced_inversion_and_respects_context() {
+    let must_detect_unsafe = [
+        // Terra R5 exact balanced-inversion false-negative repro (added text, added closer,
+        // added unsafe block, added opening quote — balanced under naive Code start!)
+        "diff --git a/src/lib.rs b/src/lib.rs\n\
+         --- a/src/lib.rs\n\
+         +++ b/src/lib.rs\n\
+         @@ -10,2 +10,6 @@\n\
+         +    still inside pre-hunk multiline string\n\
+         +    \";\n\
+         +unsafe { core::ptr::read(p); }\n\
+         +let next = \"\n",
+        // Added closer NOT the first added line, preceded by context inside pre-hunk string
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -20,3 +20,7 @@\n",
+            " still inside pre-hunk string\n",
+            "+more string text\n",
+            "+end\";\n",
+            "+unsafe { raw(); }\n",
+            "+let again = \"\n",
+        ),
+        // Raw string balanced inversion (r#" ... "#;)
+        "diff --git a/src/lib.rs b/src/lib.rs\n\
+         --- a/src/lib.rs\n\
+         +++ b/src/lib.rs\n\
+         @@ -30,2 +30,6 @@\n\
+         +    raw text\n\
+         +    \"#;\n\
+         +unsafe { raw(); }\n\
+         +let next_raw = r#\"\n",
+        // Pre-hunk block comment containing an unclosed quote before `*/`
+        "diff --git a/src/lib.rs b/src/lib.rs\n\
+         --- a/src/lib.rs\n\
+         +++ b/src/lib.rs\n\
+         @@ -40,2 +40,6 @@\n\
+         +    don't forget \"quote in comment\n\
+         +    */\n\
+         +unsafe { raw(); }\n\
+         +let s = \"\n",
+    ];
+    for diff in must_detect_unsafe {
+        let pr = extract_pr_v1_offline(diff).expect("pr parse");
+        assert!(
+            pr.uses_unsafe_ffi,
+            "sound hunk lexer MUST detect unsafe in:\n{diff}"
+        );
+    }
+
+    let must_stay_safe = [
+        // Terra R5 exact context-bounded multiline string false-positive repro
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,3 +10,4 @@\n",
+            " let s = \"\n",
+            "+unsafe { raw(); }\n",
+            " \";\n",
+        ),
+        // Context-bounded multiline raw string
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -15,3 +15,4 @@\n",
+            " let r = r#\"\n",
+            "+unsafe { raw(); }\n",
+            " \"#;\n",
+        ),
+        // Normal single-line string literal at mid-file hunk
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -25,1 +25,2 @@\n",
+            "+let s = \"unsafe { foo() }\";\n",
+        ),
+        // Unchanged context unsafe block with benign added line
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -35,3 +35,4 @@\n",
+            " unsafe { old(); }\n",
+            "+let benign = 1;\n",
+        ),
+    ];
+    for diff in must_stay_safe {
+        let pr = extract_pr_v1_offline(diff).expect("pr parse");
+        assert!(
+            !pr.uses_unsafe_ffi,
+            "sound hunk lexer MUST NOT false-positive on:\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r5_p1_4_renamed_cargo_deps_and_cargo_lock_ffi_markers() {
+    let must_detect = [
+        // Terra R5 exact renamed inline dependency repro
+        "diff --git a/Cargo.toml b/Cargo.toml\n\
+         --- a/Cargo.toml\n\
+         +++ b/Cargo.toml\n\
+         @@ -10,2 +10,3 @@\n\
+         +sys = { package = \"windows-sys\", version = \"0.59\" }\n",
+        // Table-style renamed dependency
+        "diff --git a/Cargo.toml b/Cargo.toml\n\
+         @@ -10,2 +10,4 @@\n\
+         +[dependencies.sys]\n\
+         +package = \"windows-sys\"\n\
+         +version = \"0.59\"\n",
+        // Dotted renamed dependency
+        "diff --git a/Cargo.toml b/Cargo.toml\n\
+         @@ -10,1 +10,2 @@\n\
+         +sys.package = \"libc\"\n",
+        // Table header dependency
+        "diff --git a/Cargo.toml b/Cargo.toml\n\
+         @@ -10,1 +10,3 @@\n\
+         +[target.'cfg(windows)'.dependencies.windows-sys]\n\
+         +version = \"0.59\"\n",
+        // Terra R5 exact Cargo.lock package name addition
+        "diff --git a/Cargo.lock b/Cargo.lock\n\
+         --- a/Cargo.lock\n\
+         +++ b/Cargo.lock\n\
+         @@ -100,2 +100,7 @@\n\
+         +[[package]]\n\
+         +name = \"windows-sys\"\n\
+         +version = \"0.59.0\"\n",
+        // Cargo.lock dependency entry addition
+        "diff --git a/Cargo.lock b/Cargo.lock\n\
+         @@ -50,2 +50,3 @@\n\
+         + \"libc 0.2.155\",\n",
+    ];
+    for diff in must_detect {
+        let pr = extract_pr_v1_offline(diff).expect("pr parse");
+        assert!(pr.uses_unsafe_ffi, "must detect Cargo FFI dep in:\n{diff}");
+    }
+
+    let must_ignore = [
+        // Commented-out renamed dependency in Cargo.toml
+        "diff --git a/Cargo.toml b/Cargo.toml\n\
+         @@ -10,1 +10,2 @@\n\
+         +# sys = { package = \"windows-sys\", version = \"0.59\" }\n",
+        // Unrelated prose in Cargo.toml description mentioning package = "windows-sys"
+        "diff --git a/Cargo.toml b/Cargo.toml\n\
+         @@ -1,2 +1,3 @@\n\
+         +description = \"example showing package = \\\"windows-sys\\\"\"\n",
+        // Commented-out Cargo.lock entry and safe crate
+        "diff --git a/Cargo.lock b/Cargo.lock\n\
+         @@ -10,1 +10,4 @@\n\
+         +# name = \"windows-sys\"\n\
+         +[[package]]\n\
+         +name = \"serde\"\n",
+    ];
+    for diff in must_ignore {
+        let pr = extract_pr_v1_offline(diff).expect("pr parse");
+        assert!(
+            !pr.uses_unsafe_ffi,
+            "must ignore comments/prose in:\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r5_p2_1_warning_source_snippet_with_panicked_at_stays_clean_while_real_panics_fail() {
+    // Terra R5 exact repro: numbered warning source snippet containing "panicked at"
+    let benign_warning_with_panic_literal = "\
+warning: unused variable: `msg`
+  --> src/lib.rs:12:9
+   |
+12 |     let msg = \"panicked at\";
+   |         ^^^ help: if this is intentional, prefix it with an underscore: `_msg`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.42s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+    let clean = extract_failure_v1_offline(benign_warning_with_panic_literal)
+        .expect("warning source snippet with 'panicked at' must stay clean");
+    assert!(clean.is_all_null(), "expected all-null clean: {clean:?}");
+
+    // Real warning-adjacent panic outside a numbered source gutter MUST still be extracted!
+    let real_panic_after_warning = "\
+warning: unused variable: `x`
+  --> src/lib.rs:10:9
+thread 'tests::boom' panicked at src/lib.rs:42:9:
+assertion failed: false
+";
+    let parsed = extract_failure_v1_offline(real_panic_after_warning)
+        .expect("real panic after warning must parse");
+    assert_eq!(parsed.primary_file.as_deref(), Some("src/lib.rs"));
+    assert_eq!(parsed.line_number, Some(42));
+    assert_eq!(parsed.failing_test.as_deref(), Some("boom"));
+
+    // Standalone panic without parseable file/line/test MUST fail closed!
+    assert!(
+        extract_failure_v1_offline("thread 'main' panicked at unexpected failure\n").is_err(),
+        "unstructured panic must fail closed"
+    );
 }

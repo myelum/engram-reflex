@@ -331,14 +331,16 @@ pub fn parse_strict_data(schema: ExtractSchema, raw_json: &str) -> Result<Extrac
     let trimmed = raw_json.trim();
     match schema {
         ExtractSchema::FailureV1 => {
-            let parsed: FailureV1 = serde_json::from_str(trimmed)
-                .map_err(|err| format!("strict failure.v1 validation failed: {err}"))?;
+            let parsed: FailureV1 = serde_json::from_str(trimmed).map_err(|_| {
+                "strict failure.v1 validation failed: invalid schema or JSON payload".to_owned()
+            })?;
             parsed.validate()?;
             Ok(ExtractedData::Failure(parsed))
         }
         ExtractSchema::PrV1 => {
-            let parsed: PrV1 = serde_json::from_str(trimmed)
-                .map_err(|err| format!("strict pr.v1 validation failed: {err}"))?;
+            let parsed: PrV1 = serde_json::from_str(trimmed).map_err(|_| {
+                "strict pr.v1 validation failed: invalid schema or JSON payload".to_owned()
+            })?;
             parsed.validate()?;
             Ok(ExtractedData::Pr(parsed))
         }

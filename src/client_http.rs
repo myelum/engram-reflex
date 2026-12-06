@@ -8,7 +8,7 @@ use crate::config::Provider;
 use crate::egress::{DECIDE_CUSTOM_API_KEY_ENV, is_custom_gateway_url};
 use crate::secret::{SecretString, load_api_key, redact_secrets};
 use crate::types::{DecisionResponse, Question};
-use crate::wire::{GeminiPayload, OpenRouterPayload, WireInput, extract_error_message_redacted};
+use crate::wire::{GeminiPayload, OpenRouterPayload, WireInput, format_http_error_diagnostic};
 
 const USER_AGENT: &str = "decide-cli/1.0";
 
@@ -175,8 +175,8 @@ where
             ))),
         };
     }
-    // Decode recognized JSON error message and redact BEFORE truncating (no raw body echo).
-    let safe_msg = extract_error_message_redacted(status, &raw_bytes, &[api_key]);
+    // Never echo provider response body bytes or decoded text in error diagnostics (P1-2).
+    let safe_msg = format_http_error_diagnostic(status);
     Ok(ChatHttpOutcome::HttpError {
         status,
         message: safe_msg,
@@ -189,16 +189,17 @@ pub(crate) fn is_retryable_status(status: Option<u16>) -> bool {
 
 pub(crate) fn format_transport_error(err: ureq::Error) -> (bool, String) {
     match err {
-        ureq::Error::Timeout(kind) => (true, format!("request timed out: {kind}")),
+        ureq::Error::Timeout(_) => (true, "request timed out".to_owned()),
         ureq::Error::Io(io_err)
             if matches!(
                 io_err.kind(),
                 std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
             ) =>
         {
-            (true, format!("request timed out: {io_err}"))
+            (true, "request timed out".to_owned())
         }
-        other => (true, format!("network error: {other}")),
+        ureq::Error::Io(io_err) => (true, format!("network I/O error ({:?})", io_err.kind())),
+        _ => (true, "network transport error".to_owned()),
     }
 }
 

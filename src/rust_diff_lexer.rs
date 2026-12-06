@@ -5,9 +5,26 @@
 //! char/byte literals across lines without scanning string or comment contents as code.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StringMode {
+pub(crate) enum InitialLexState {
+    Code,
+    InNormalString,
+    InRawString(usize),
+    InBlockComment(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringMode {
     Normal { capture_abi: bool },
     Raw { hashes: usize, capture_abi: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PostCloseCheck {
+    None,
+    WaitingForInitialClose,
+    ExpectValidNextToken,
+    Verified,
+    Invalid,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,35 +37,64 @@ enum PrevToken {
 
 pub(crate) struct RustDiffLexer {
     block_comment_depth: usize,
-    pub(crate) string_mode: Option<StringMode>,
+    string_mode: Option<StringMode>,
     abi_buf: String,
     prev: PrevToken,
+    post_close_check: PostCloseCheck,
 }
 
 impl RustDiffLexer {
     pub(crate) fn new() -> Self {
+        Self::with_initial(InitialLexState::Code)
+    }
+
+    pub(crate) fn with_initial(state: InitialLexState) -> Self {
+        let (block_comment_depth, string_mode, post_close_check) = match state {
+            InitialLexState::Code => (0, None, PostCloseCheck::None),
+            InitialLexState::InNormalString => (
+                0,
+                Some(StringMode::Normal { capture_abi: false }),
+                PostCloseCheck::WaitingForInitialClose,
+            ),
+            InitialLexState::InRawString(hashes) => (
+                0,
+                Some(StringMode::Raw {
+                    hashes,
+                    capture_abi: false,
+                }),
+                PostCloseCheck::WaitingForInitialClose,
+            ),
+            InitialLexState::InBlockComment(depth) => (depth, None, PostCloseCheck::None),
+        };
         Self {
-            block_comment_depth: 0,
-            string_mode: None,
+            block_comment_depth,
+            string_mode,
             abi_buf: String::new(),
             prev: PrevToken::None,
+            post_close_check,
         }
     }
 
-    pub(crate) fn reset(&mut self) {
-        self.block_comment_depth = 0;
-        self.string_mode = None;
-        self.abi_buf.clear();
-        self.prev = PrevToken::None;
+    pub(crate) fn is_invalid(&self) -> bool {
+        self.post_close_check == PostCloseCheck::Invalid
     }
 
     /// Lex one source line, returning `true` as soon as unsafe or FFI code is observed.
     pub(crate) fn lex_line(&mut self, line: &str) -> bool {
+        self.lex_line_with_flag(line, true)
+    }
+
+    /// Lex one source line; when `record_unsafe` is `false` (e.g. unchanged diff context),
+    /// state transitions are tracked without triggering on pre-existing unsafe code.
+    pub(crate) fn lex_line_with_flag(&mut self, line: &str, record_unsafe: bool) -> bool {
+        if self.post_close_check == PostCloseCheck::Invalid {
+            return false;
+        }
         let b = line.as_bytes();
         let mut i = 0;
         while i < b.len() {
             if let Some(mode) = self.string_mode {
-                if self.advance_in_string(b, &mut i, mode) {
+                if self.advance_in_string(b, &mut i, mode, record_unsafe) {
                     return true;
                 }
                 continue;
@@ -68,6 +114,12 @@ impl RustDiffLexer {
                 self.block_comment_depth = 1;
                 i += 2;
                 continue;
+            }
+            if self.post_close_check == PostCloseCheck::ExpectValidNextToken
+                && !self.validate_post_string_token(line, b, i)
+            {
+                self.post_close_check = PostCloseCheck::Invalid;
+                return false;
             }
             if let Some((hashes, after_open)) = match_raw_string_open(b, i) {
                 let capture_abi = self.prev == PrevToken::Extern && b[i] == b'r';
@@ -105,7 +157,7 @@ impl RustDiffLexer {
                 continue;
             }
             if b[i] == b'{' {
-                if matches!(self.prev, PrevToken::Unsafe | PrevToken::Extern) {
+                if matches!(self.prev, PrevToken::Unsafe | PrevToken::Extern) && record_unsafe {
                     return true;
                 }
                 self.prev = PrevToken::None;
@@ -118,7 +170,7 @@ impl RustDiffLexer {
                 while i < b.len() && is_ident_byte(b[i]) {
                     i += 1;
                 }
-                if self.handle_ident(&line[start..i]) {
+                if self.handle_ident(&line[start..i], record_unsafe) {
                     return true;
                 }
                 continue;
@@ -129,7 +181,32 @@ impl RustDiffLexer {
         false
     }
 
-    fn advance_in_string(&mut self, b: &[u8], i: &mut usize, mode: StringMode) -> bool {
+    fn validate_post_string_token(&mut self, line: &str, b: &[u8], i: usize) -> bool {
+        if is_valid_post_string_punct(b[i]) {
+            self.post_close_check = PostCloseCheck::Verified;
+            return true;
+        }
+        if is_ident_start(b[i]) {
+            let mut end = i + 1;
+            while end < b.len() && is_ident_byte(b[end]) {
+                end += 1;
+            }
+            let ident = &line[i..end];
+            if matches!(ident, "as" | "if" | "else" | "in" | "match" | "where") {
+                self.post_close_check = PostCloseCheck::Verified;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn advance_in_string(
+        &mut self,
+        b: &[u8],
+        i: &mut usize,
+        mode: StringMode,
+        record_unsafe: bool,
+    ) -> bool {
         match mode {
             StringMode::Normal { capture_abi } => {
                 while *i < b.len() {
@@ -140,7 +217,10 @@ impl RustDiffLexer {
                     if b[*i] == b'"' {
                         *i += 1;
                         self.string_mode = None;
-                        return capture_abi && is_ffi_abi(&self.abi_buf);
+                        if self.post_close_check == PostCloseCheck::WaitingForInitialClose {
+                            self.post_close_check = PostCloseCheck::ExpectValidNextToken;
+                        }
+                        return record_unsafe && capture_abi && is_ffi_abi(&self.abi_buf);
                     }
                     if capture_abi && self.abi_buf.len() < 32 {
                         self.abi_buf.push(b[*i] as char);
@@ -165,7 +245,10 @@ impl RustDiffLexer {
                         if matched == hashes {
                             *i += 1 + hashes;
                             self.string_mode = None;
-                            return capture_abi && is_ffi_abi(&self.abi_buf);
+                            if self.post_close_check == PostCloseCheck::WaitingForInitialClose {
+                                self.post_close_check = PostCloseCheck::ExpectValidNextToken;
+                            }
+                            return record_unsafe && capture_abi && is_ffi_abi(&self.abi_buf);
                         }
                     }
                     if capture_abi && self.abi_buf.len() < 32 {
@@ -192,15 +275,31 @@ impl RustDiffLexer {
         }
     }
 
-    fn handle_ident(&mut self, ident: &str) -> bool {
+    fn handle_ident(&mut self, ident: &str, record_unsafe: bool) -> bool {
         if self.prev == PrevToken::Unsafe && matches!(ident, "fn" | "impl" | "trait" | "extern") {
-            return true;
+            if record_unsafe {
+                return true;
+            }
+            self.prev = if ident == "extern" {
+                PrevToken::Extern
+            } else {
+                PrevToken::None
+            };
+            return false;
         }
         if self.prev == PrevToken::AttrOpen && ident == "link" {
-            return true;
+            if record_unsafe {
+                return true;
+            }
+            self.prev = PrevToken::None;
+            return false;
         }
         if is_ffi_ident(ident) {
-            return true;
+            if record_unsafe {
+                return true;
+            }
+            self.prev = PrevToken::None;
+            return false;
         }
         self.prev = match ident {
             "unsafe" => PrevToken::Unsafe,
@@ -209,6 +308,32 @@ impl RustDiffLexer {
         };
         false
     }
+}
+
+fn is_valid_post_string_punct(byte: u8) -> bool {
+    matches!(
+        byte,
+        b';' | b','
+            | b')'
+            | b']'
+            | b'}'
+            | b'.'
+            | b'?'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'='
+            | b'!'
+            | b'<'
+            | b'>'
+            | b'&'
+            | b'|'
+            | b'^'
+            | b':'
+            | b'@'
+    )
 }
 
 fn match_raw_string_open(b: &[u8], i: usize) -> Option<(usize, usize)> {

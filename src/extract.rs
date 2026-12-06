@@ -337,7 +337,7 @@ fn parse_chat_completion_strict(
     raw_bytes: &[u8],
 ) -> Result<(ExtractedData, String), String> {
     let envelope: Value = serde_json::from_slice(raw_bytes)
-        .map_err(|err| format!("invalid OpenRouter chat JSON response: {err}"))?;
+        .map_err(|_| "provider returned invalid JSON response".to_owned())?;
     let resolved_model = envelope
         .get("model")
         .and_then(Value::as_str)
