@@ -316,12 +316,41 @@ pub(crate) fn is_line_continuation_backslash(b: &[u8], i: usize) -> bool {
     i + 1 == b.len() || (i + 2 == b.len() && b[i + 1] == b'\r')
 }
 
-pub(crate) fn is_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_'
+/// Return `true` when `ch` can start a Rust identifier (ASCII `[A-Za-z_]` or non-ASCII
+/// Unicode non-whitespace/non-control scalar, covering XID_Start with zero extra crates).
+pub(crate) fn is_ident_start_char(ch: char) -> bool {
+    ch.is_ascii_alphabetic()
+        || ch == '_'
+        || (!ch.is_ascii() && !ch.is_whitespace() && !ch.is_control())
+}
+
+/// Return `true` when `ch` can continue a Rust identifier (ASCII `[A-Za-z0-9_]` or
+/// non-ASCII Unicode non-whitespace/non-control scalar, covering XID_Continue).
+pub(crate) fn is_ident_continue_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || ch == '_'
+        || (!ch.is_ascii() && !ch.is_whitespace() && !ch.is_control())
+}
+
+/// Scan a Rust identifier starting at byte offset `start` in `line`, returning its end byte offset.
+pub(crate) fn scan_ident_end(line: &str, start: usize) -> Option<usize> {
+    let mut chars = line.get(start..)?.chars();
+    let first = chars.next()?;
+    if !is_ident_start_char(first) {
+        return None;
+    }
+    let mut end = start + first.len_utf8();
+    for ch in chars {
+        if !is_ident_continue_char(ch) {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    Some(end)
 }
 
 pub(crate) fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
 }
 
 /// Fail-closed ABI check: any undecodable ABI literal or any ABI other than exact `"Rust"`

@@ -7,9 +7,9 @@
 
 use crate::rust_diff_string::{StringCloseResult, StringKind, StringMode, StringScanner};
 use crate::rust_diff_tokens::{
-    advance_block_comment, is_ffi_attr, is_ffi_ident, is_ident_byte, is_ident_start,
-    is_post_string_delimiter_byte, is_post_string_keyword, is_value_introducer_byte,
-    is_value_introducer_ident, looks_like_in_hunk_string_opener, match_char_or_byte_literal,
+    advance_block_comment, is_ffi_attr, is_ffi_ident, is_post_string_delimiter_byte,
+    is_post_string_keyword, is_value_introducer_byte, is_value_introducer_ident,
+    looks_like_in_hunk_string_opener, match_char_or_byte_literal, scan_ident_end,
 };
 use crate::rust_foreign_block::ForeignBlockTracker;
 
@@ -204,36 +204,23 @@ impl RustDiffLexer {
                 i += 1;
                 continue;
             }
-            if is_ident_start(b[i]) {
-                let after_apos = i > 0 && b[i - 1] == b'\'';
-                let (ident, is_raw) = if b[i] == b'r'
-                    && i + 2 < b.len()
-                    && b[i + 1] == b'#'
-                    && is_ident_start(b[i + 2])
-                {
-                    let raw_start = i + 2;
-                    i = raw_start + 1;
-                    while i < b.len() && is_ident_byte(b[i]) {
-                        i += 1;
-                    }
-                    (&line[raw_start..i], true)
-                } else {
-                    let start = i;
-                    i += 1;
-                    while i < b.len() && is_ident_byte(b[i]) {
-                        i += 1;
-                    }
-                    (&line[start..i], false)
-                };
-                found |= self.note_code_token(
-                    !after_apos && !is_raw && is_post_string_keyword(ident),
-                    record_unsafe,
-                );
-                found |= self
-                    .foreign
-                    .on_ident(ident, after_apos, is_raw, record_unsafe);
-                found |= self.handle_ident(ident, after_apos, is_raw, record_unsafe);
+            if let Some((next_i, hit)) = self.try_lex_ident(line, i, record_unsafe) {
+                found |= hit;
+                i = next_i;
                 continue;
+            }
+            if b[i] >= 0x80 {
+                if let Some(ch) = line[i..].chars().next() {
+                    if !ch.is_whitespace() {
+                        found |= self.note_code_token(false, record_unsafe);
+                        found |= self.foreign.on_punct(b[i], record_unsafe);
+                        self.prev = PrevToken::None;
+                        self.after_value_introducer = false;
+                    }
+                    i += ch.len_utf8();
+                    continue;
+                }
+                break;
             }
             found |= self.note_code_token(is_post_string_delimiter_byte(b[i]), record_unsafe);
             found |= self.foreign.on_punct(b[i], record_unsafe);
@@ -242,6 +229,34 @@ impl RustDiffLexer {
             i += 1;
         }
         found
+    }
+
+    fn try_lex_ident(
+        &mut self,
+        line: &str,
+        i: usize,
+        record_unsafe: bool,
+    ) -> Option<(usize, bool)> {
+        let b = line.as_bytes();
+        let after_apos = i > 0 && b[i - 1] == b'\'';
+        let (ident, end, is_raw) = if b[i] == b'r'
+            && i + 2 < b.len()
+            && b[i + 1] == b'#'
+            && let Some(end) = scan_ident_end(line, i + 2)
+        {
+            (&line[i + 2..end], end, true)
+        } else {
+            let end = scan_ident_end(line, i)?;
+            (&line[i..end], end, false)
+        };
+        let hit = self.note_code_token(
+            !after_apos && !is_raw && is_post_string_keyword(ident),
+            record_unsafe,
+        ) | self
+            .foreign
+            .on_ident(ident, after_apos, is_raw, record_unsafe)
+            | self.handle_ident(ident, after_apos, is_raw, record_unsafe);
+        Some((end, hit))
     }
 
     fn try_multi_byte_punct(

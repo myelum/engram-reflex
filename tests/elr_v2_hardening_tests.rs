@@ -4735,3 +4735,85 @@ fn r12_p1_raw_identifiers_in_extern_macros_items_and_safe_code() {
         );
     }
 }
+
+// ---------- Terra R13 P1 Regression Tests (Unicode Identifiers & Raw Unicode Idents) ----------
+
+#[test]
+fn r13_p1_unicode_and_raw_unicode_identifiers_in_extern_blocks_and_safe_code() {
+    let must_detect = [
+        // Exact Terra R13 repros: `r#café!()`, `ffi::r#café!()`, `r#über!()`, `café!()`, `fn café();`
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            "     r#café!();\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            "     ffi::r#café!();\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            "     r#über!();\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            "     café!();\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing();\n",
+            "+    fn café();\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing();\n",
+            "+    fn r#über<'r#café>(p: &'r#café u8);\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing();\n",
+            "+    static r#café: i32;\n",
+            " }\n",
+        ),
+    ];
+    for diff in must_detect {
+        assert!(
+            extract_pr_v1_offline(diff)
+                .expect("parse unicode extern diff")
+                .uses_unsafe_ffi,
+            "Unicode / raw-Unicode identifier in omitted-opener extern block MUST be detected:\n{diff}"
+        );
+    }
+
+    let must_stay_safe = [
+        "@@ -10,1 +10,2 @@\n+let r#café = 1;\n",
+        "@@ -10,1 +10,2 @@\n+let café\u{00a0}= 1;\n",
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     r#café!();\n",
+            "+    ffi::r#café!();\n",
+            " }\n",
+        ),
+    ];
+    for diff in must_stay_safe {
+        assert!(
+            !extract_pr_v1_offline(diff)
+                .expect("parse safe unicode diff")
+                .uses_unsafe_ffi,
+            "safe Unicode binding / NBSP / standalone macro body MUST stay false:\n{diff}"
+        );
+    }
+}
