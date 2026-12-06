@@ -35,6 +35,7 @@ pub(crate) enum ItemStep {
     Continue,
     Invalid,
     Complete { added: bool, unambiguous: bool },
+    CompleteMacro { added: bool },
 }
 
 #[derive(Clone, Copy)]

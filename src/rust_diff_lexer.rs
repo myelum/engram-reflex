@@ -47,7 +47,6 @@ pub(crate) struct RustDiffLexer {
     prev: PrevToken,
     after_value_introducer: bool,
     spec_state: SpeculativeCloseState,
-    saw_trait: bool,
     foreign: ForeignBlockTracker,
 }
 
@@ -107,17 +106,12 @@ impl RustDiffLexer {
             prev: PrevToken::None,
             after_value_introducer: false,
             spec_state,
-            saw_trait: false,
             foreign,
         }
     }
 
     pub(crate) fn in_extern_block(&self) -> bool {
         self.extern_block_brace_depth > 0
-    }
-
-    pub(crate) fn saw_trait_keyword(&self) -> bool {
-        self.saw_trait
     }
 
     pub(crate) fn speculative_extern_found(&self) -> bool {
@@ -351,9 +345,6 @@ impl RustDiffLexer {
             return false;
         }
         self.after_value_introducer = !is_raw && is_value_introducer_ident(ident);
-        if !is_raw && ident == "trait" {
-            self.saw_trait = true;
-        }
         if !is_raw
             && let PrevToken::Unsafe { from_added } = self.prev
             && matches!(ident, "fn" | "impl" | "trait" | "extern")

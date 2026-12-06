@@ -30,6 +30,7 @@ mod rust_diff_string;
 mod rust_diff_tokens;
 mod rust_foreign_block;
 mod rust_foreign_items;
+mod rust_foreign_macro;
 pub mod secret;
 mod sha256;
 mod toml_scan;

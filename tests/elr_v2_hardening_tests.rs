@@ -4431,12 +4431,13 @@ fn r10_p1_2_unambiguous_foreign_decls_comments_and_ffi_attrs_detected() {
 #[test]
 fn r10_p1_2_traits_normal_statics_structs_and_safe_code_stay_safe() {
     let must_stay_safe = [
-        // Trait hunk header suppresses speculative extern block for private bodiless fn
+        // Trait opener visible in hunk body itself proves non-extern context
         concat!(
             "diff --git a/src/lib.rs b/src/lib.rs\n",
             "--- a/src/lib.rs\n",
             "+++ b/src/lib.rs\n",
-            "@@ -40,2 +40,3 @@ trait MyTrait {\n",
+            "@@ -40,3 +40,4 @@\n",
+            " trait MyTrait {\n",
             "     fn existing();\n",
             "+    fn added_method();\n",
             " }\n",
@@ -4516,6 +4517,132 @@ fn r10_p1_2_traits_normal_statics_structs_and_safe_code_stay_safe() {
                 .expect("parse safe diff")
                 .uses_unsafe_ffi,
             "trait / normal static / struct / safe edit MUST stay false:\n{diff}"
+        );
+    }
+}
+
+// ---------- Terra R11 P1-1 & Fail-Closed Ambiguity Policy Regression Tests ----------
+
+#[test]
+fn r11_p1_1_macros_in_extern_block_and_nested_extern_under_trait_header_detected() {
+    let must_detect = [
+        // Exact Terra R11 P1-1a repro: macro invocation inside omitted-opener extern block
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            "     make_foreign!();\n",
+            " }\n",
+        ),
+        // Path-qualified brace macro (`crate::ffi::make_foreign! { ... }`) alongside added fn
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            "     crate::ffi::make_foreign! { #[cfg(unix)] fn generated(); }\n",
+            " }\n",
+        ),
+        // Leading-`::` bracket macro (`::ffi::make_foreign![a, b];`) alongside added fn
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            "     ::ffi::make_foreign![a, b];\n",
+            " }\n",
+        ),
+        // Added macro invocation next to an existing foreign `fn`
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing();\n",
+            "+    make_foreign!(extra_sym);\n",
+            " }\n",
+        ),
+        // Exact Terra R11 P1-1b repro: `trait` hunk header MUST NOT suppress speculative
+        // foreign-block scanning (a trait default method can legally nest `extern "C" { ... }`).
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -40,2 +40,3 @@ trait MyTrait {\n",
+            "     fn existing();\n",
+            "+    fn added();\n",
+            " }\n",
+        ),
+    ];
+    for diff in must_detect {
+        assert!(
+            extract_pr_v1_offline(diff)
+                .expect("parse R11 foreign/macro diff")
+                .uses_unsafe_ffi,
+            "macro-in-extern and nested-extern-under-trait-header MUST fail closed (true):\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r11_p1_2_fail_closed_ambiguity_policy_and_safe_macro_function_bodies() {
+    // Documented fail-closed ambiguity policy on partial mid-file diffs:
+    // 1. Byte-string indexing continuation after `"` fails closed (true).
+    let ambiguous_string_index = concat!(
+        "@@ -10,2 +10,3 @@\n",
+        " let s = \"\n",
+        "+[unsafe { 0 }];\n",
+        " \";\n",
+    );
+    assert!(
+        extract_pr_v1_offline(ambiguous_string_index)
+            .expect("ambiguous string index")
+            .uses_unsafe_ffi
+    );
+
+    // 2. Plain enclosed prose stays false, and unambiguous safe macro/function/trait hunks stay false.
+    let unambiguous_safe = [
+        concat!(
+            "@@ -10,2 +10,3 @@\n",
+            " let s = \"\n",
+            "+unsafe {}\n",
+            " \";\n",
+        ),
+        // Normal function body containing only macro invocations (no foreign decls)
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     println!(\"hello\");\n",
+            "+    println!(\"world\");\n",
+            " }\n",
+        ),
+        // Normal path-qualified function calls (no `!`)
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     foo::bar(1);\n",
+            "+    foo::baz(2);\n",
+            " }\n",
+        ),
+        // Unambiguous trait method with `&self`, `async fn`, `const fn`, or `const` item
+        concat!(
+            "@@ -40,2 +40,3 @@ trait MyTrait {\n",
+            "     fn existing(&self);\n",
+            "+    fn added(&self);\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     const MAX: usize = 1;\n",
+            "+    fn other();\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     async fn existing();\n",
+            "+    fn other();\n",
+            " }\n",
+        ),
+    ];
+    for diff in unambiguous_safe {
+        assert!(
+            !extract_pr_v1_offline(diff)
+                .expect("parse unambiguous safe diff")
+                .uses_unsafe_ffi,
+            "unambiguous safe prose / macro function body / trait MUST stay false:\n{diff}"
         );
     }
 }

@@ -186,6 +186,13 @@ pub(crate) fn is_value_introducer_ident(ident: &str) -> bool {
 /// indexing/block opener, method/range access, try operator, or binary operator immediately
 /// after a closing string/byte-string/raw-string literal (`"..." ;`, `b"..."[i]`,
 /// `if x == "..." {`, `"..."?`, `"...".len()`, `"..." - rhs`, `"=>`, etc.).
+///
+/// Under the offline `pr.v1` fail-closed ambiguity policy on partial diffs (matching
+/// `src/cargo_ffi_scan.rs`), a hunk such as `let s = "\n+[unsafe { 0 }];\n";` is lexically
+/// compatible with both enclosed string prose and a pre-hunk byte string closed by `"` and
+/// indexed by `[unsafe { 0 }]`. Any valid Rust post-string continuation preserves the
+/// `uses_unsafe_ffi: true` finding, whereas unambiguous enclosed prose starting with a
+/// non-post-string token (e.g. `let s = "\n+unsafe {}\n";`) stays `false`.
 pub(crate) fn is_post_string_delimiter_byte(byte: u8) -> bool {
     matches!(
         byte,

@@ -7,9 +7,21 @@
 //!   an `extern` block (bodiless `static`, bodiless `pub fn`, `safe fn`, `safe static`,
 //!   and C-variadic bodiless `fn(..., ...);`), resetting cleanly on non-foreign tokens.
 //! - `SpeculativeExtern`: validates an omitted-opener mid-file hunk up to its
-//!   enclosing `}` against Rust's `ExternBlock` item grammar.
+//!   enclosing `}` against Rust's `ExternBlock` item grammar (foreign `static`, `fn`,
+//!   `type`, attributes, and macro invocations such as `make_foreign!();`).
+//!
+//! ## Fail-closed ambiguity policy on partial diffs
+//! Matching `src/cargo_ffi_scan.rs`, `pr.v1` `uses_unsafe_ffi` is a safety-critical
+//! fail-closed gate and the offline scanner receives only diff text without full-file
+//! context. A mid-file hunk such as `fn existing();\n+ fn added();\n}` (even under a
+//! `trait` hunk header, since a default trait method may legally nest `extern "C" { ... }`)
+//! is lexically compatible with an omitted-opener foreign block and intentionally fails
+//! closed (`true`). Unambiguous non-foreign hunks (`trait` opener inside the hunk,
+//! `self`/`Self`, type/const generic `<T>`, function bodies, `async`/`const`, initialized
+//! statics, struct/enum fields, or normal statements) still return `false`.
 
 use crate::rust_foreign_items::{FnDecl, ItemStep, StaticDecl};
+use crate::rust_foreign_macro::{AttrState, MacroDecl, PubState};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrackerMode {
@@ -23,17 +35,8 @@ enum ItemState {
         attr_added: bool,
         has_outer_attr: bool,
     },
-    InAttr {
-        bracket_depth: usize,
-        is_inner: bool,
-        attr_added: bool,
-        has_outer_attr: bool,
-    },
-    AfterPub {
-        vis_parens: usize,
-        saw_vis: bool,
-        added: bool,
-    },
+    InAttr(AttrState),
+    AfterPub(PubState),
     ExpectFnOrStatic {
         has_pub: bool,
         has_safe: bool,
@@ -41,11 +44,17 @@ enum ItemState {
     },
     InStatic(StaticDecl),
     InFn(FnDecl),
+    InMacro(MacroDecl),
     InType {
         added: bool,
         saw_name: bool,
     },
 }
+
+const EXPECT_FRESH: ItemState = ItemState::ExpectItem {
+    attr_added: false,
+    has_outer_attr: false,
+};
 
 pub(crate) struct ForeignBlockTracker {
     mode: TrackerMode,
@@ -58,13 +67,7 @@ pub(crate) struct ForeignBlockTracker {
 
 impl ForeignBlockTracker {
     pub(crate) fn new_unambiguous() -> Self {
-        Self::with_mode(
-            TrackerMode::Unambiguous,
-            ItemState::ExpectItem {
-                attr_added: false,
-                has_outer_attr: false,
-            },
-        )
+        Self::with_mode(TrackerMode::Unambiguous, EXPECT_FRESH)
     }
 
     pub(crate) fn new_speculative_extern(mid_fn_parens: usize, mid_return: bool) -> Self {
@@ -73,10 +76,7 @@ impl ForeignBlockTracker {
         } else if mid_return {
             ItemState::InFn(FnDecl::mid_return())
         } else {
-            ItemState::ExpectItem {
-                attr_added: false,
-                has_outer_attr: false,
-            }
+            EXPECT_FRESH
         };
         Self::with_mode(TrackerMode::SpeculativeExtern, state)
     }
@@ -101,12 +101,12 @@ impl ForeignBlockTracker {
 
     fn in_progress_item_added(&self) -> bool {
         match self.state {
-            ItemState::ExpectItem { .. } | ItemState::InAttr { .. } => false,
-            ItemState::AfterPub { added, .. }
-            | ItemState::ExpectFnOrStatic { added, .. }
-            | ItemState::InType { added, .. } => added,
+            ItemState::ExpectItem { .. } | ItemState::InAttr(_) => false,
+            ItemState::AfterPub(p) => p.added,
+            ItemState::ExpectFnOrStatic { added, .. } | ItemState::InType { added, .. } => added,
             ItemState::InStatic(s) => s.added,
             ItemState::InFn(f) => f.added,
+            ItemState::InMacro(m) => m.added,
         }
     }
 
@@ -118,10 +118,7 @@ impl ForeignBlockTracker {
         if self.mode == TrackerMode::SpeculativeExtern {
             self.invalid = true;
         } else {
-            self.state = ItemState::ExpectItem {
-                attr_added: false,
-                has_outer_attr: false,
-            };
+            self.state = EXPECT_FRESH;
         }
     }
 
@@ -136,16 +133,18 @@ impl ForeignBlockTracker {
                 false
             }
             ItemStep::Complete { added, unambiguous } => self.complete_item(added, unambiguous),
+            ItemStep::CompleteMacro { added } => {
+                self.found_added |= added;
+                self.state = EXPECT_FRESH;
+                false
+            }
         }
     }
 
     fn complete_item(&mut self, item_added: bool, unambiguous: bool) -> bool {
         self.completed_items = self.completed_items.saturating_add(1);
         self.found_added |= item_added;
-        self.state = ItemState::ExpectItem {
-            attr_added: false,
-            has_outer_attr: false,
-        };
+        self.state = EXPECT_FRESH;
         self.mode == TrackerMode::Unambiguous && unambiguous && item_added
     }
 
@@ -153,26 +152,21 @@ impl ForeignBlockTracker {
         if !self.is_active() {
             return;
         }
-        match &mut self.state {
+        match self.state {
             ItemState::ExpectItem {
                 attr_added,
                 has_outer_attr,
             } => {
-                self.state = ItemState::InAttr {
-                    bracket_depth: 1,
-                    is_inner,
-                    attr_added: *attr_added || (!is_inner && added),
-                    has_outer_attr: *has_outer_attr || !is_inner,
-                };
+                self.state =
+                    ItemState::InAttr(AttrState::open(is_inner, added, attr_added, has_outer_attr));
             }
-            ItemState::InAttr {
-                bracket_depth,
-                is_inner: cur_inner,
-                attr_added,
-                ..
-            } => {
-                *bracket_depth = bracket_depth.saturating_add(1);
-                *attr_added |= !*cur_inner && added;
+            ItemState::InAttr(mut a) => {
+                a.open_nested(added);
+                self.state = ItemState::InAttr(a);
+            }
+            ItemState::InMacro(mut m) => {
+                let step = m.on_attr_open(added);
+                let _ = self.apply_step(ItemState::InMacro(m), step);
             }
             _ => self.fail_or_reset(),
         }
@@ -182,14 +176,23 @@ impl ForeignBlockTracker {
         if !self.is_active() {
             return;
         }
-        match &mut self.state {
-            ItemState::InAttr {
-                is_inner,
-                attr_added,
-                ..
-            } => *attr_added |= !*is_inner && added,
-            ItemState::InStatic(s) if !s.depth.is_zero() => s.added |= added,
-            ItemState::InFn(f) if !f.depth.is_zero() => f.added |= added,
+        match self.state {
+            ItemState::InAttr(mut a) => {
+                a.note_token(added);
+                self.state = ItemState::InAttr(a);
+            }
+            ItemState::InStatic(mut s) if !s.depth.is_zero() => {
+                s.added |= added;
+                self.state = ItemState::InStatic(s);
+            }
+            ItemState::InFn(mut f) if !f.depth.is_zero() => {
+                f.added |= added;
+                self.state = ItemState::InFn(f);
+            }
+            ItemState::InMacro(mut m) => {
+                let step = m.on_non_delim(added);
+                let _ = self.apply_step(ItemState::InMacro(m), step);
+            }
             _ => self.fail_or_reset(),
         }
     }
@@ -198,17 +201,22 @@ impl ForeignBlockTracker {
         if !self.is_active() {
             return false;
         }
-        match &mut self.state {
-            ItemState::InFn(f) => {
-                if !f.on_ellipsis(added) {
+        match self.state {
+            ItemState::InFn(mut f) => {
+                if f.on_ellipsis(added) {
+                    self.state = ItemState::InFn(f);
+                } else {
                     self.fail_or_reset();
                 }
             }
-            ItemState::InAttr {
-                is_inner,
-                attr_added,
-                ..
-            } => *attr_added |= !*is_inner && added,
+            ItemState::InAttr(mut a) => {
+                a.note_token(added);
+                self.state = ItemState::InAttr(a);
+            }
+            ItemState::InMacro(mut m) => {
+                let step = m.on_non_delim(added);
+                let _ = self.apply_step(ItemState::InMacro(m), step);
+            }
             _ => self.fail_or_reset(),
         }
         false
@@ -218,54 +226,45 @@ impl ForeignBlockTracker {
         if !self.is_active() {
             return false;
         }
-        match &mut self.state {
-            ItemState::InAttr {
-                is_inner,
-                attr_added,
-                ..
-            } => *attr_added |= !*is_inner && added,
-            ItemState::InStatic(s) => s.added |= added,
-            ItemState::InFn(f) => f.added |= added,
+        match self.state {
+            ItemState::InAttr(mut a) => {
+                a.note_token(added);
+                self.state = ItemState::InAttr(a);
+            }
+            ItemState::InStatic(mut s) => {
+                s.added |= added;
+                self.state = ItemState::InStatic(s);
+            }
+            ItemState::InFn(mut f) => {
+                f.added |= added;
+                self.state = ItemState::InFn(f);
+            }
+            ItemState::InMacro(mut m) => {
+                let step = m.on_non_delim(added);
+                let _ = self.apply_step(ItemState::InMacro(m), step);
+            }
             _ => self.fail_or_reset(),
         }
         false
     }
 
     fn start_item_from_kw(&mut self, ident: &str, has_pub: bool, added: bool) -> bool {
-        match ident {
-            "pub" if !has_pub => {
-                self.state = ItemState::AfterPub {
-                    vis_parens: 0,
-                    saw_vis: false,
-                    added,
-                };
-                true
-            }
-            "safe" | "unsafe" => {
-                self.state = ItemState::ExpectFnOrStatic {
-                    has_pub,
-                    has_safe: ident == "safe",
-                    added,
-                };
-                true
-            }
-            "static" => {
-                self.state = ItemState::InStatic(StaticDecl::new(added));
-                true
-            }
-            "fn" => {
-                self.state = ItemState::InFn(FnDecl::new(has_pub, false, added));
-                true
-            }
-            "type" => {
-                self.state = ItemState::InType {
-                    added,
-                    saw_name: false,
-                };
-                true
-            }
-            _ => false,
-        }
+        self.state = match ident {
+            "pub" if !has_pub => ItemState::AfterPub(PubState::new(added)),
+            "safe" | "unsafe" => ItemState::ExpectFnOrStatic {
+                has_pub,
+                has_safe: ident == "safe",
+                added,
+            },
+            "static" => ItemState::InStatic(StaticDecl::new(added)),
+            "fn" => ItemState::InFn(FnDecl::new(has_pub, false, added)),
+            "type" => ItemState::InType {
+                added,
+                saw_name: false,
+            },
+            _ => return false,
+        };
+        true
     }
 
     pub(crate) fn on_ident(
@@ -281,28 +280,28 @@ impl ForeignBlockTracker {
         let is_kw = !after_apostrophe && !is_raw_ident;
         match self.state {
             ItemState::ExpectItem { attr_added, .. } => {
-                if !(is_kw && self.start_item_from_kw(ident, false, attr_added || added)) {
+                let item_added = attr_added || added;
+                if is_kw && self.start_item_from_kw(ident, false, item_added) {
+                    return false;
+                }
+                if self.mode == TrackerMode::SpeculativeExtern
+                    && !after_apostrophe
+                    && let Some(m) = MacroDecl::from_ident(ident, is_kw, item_added)
+                {
+                    self.state = ItemState::InMacro(m);
+                } else {
                     self.fail_or_reset();
                 }
             }
-            ItemState::InAttr {
-                is_inner,
-                ref mut attr_added,
-                ..
-            } => *attr_added |= !is_inner && added,
-            ItemState::AfterPub {
-                vis_parens,
-                added: prev_added,
-                ..
-            } => {
-                let cur_added = prev_added || added;
-                if vis_parens > 0 {
-                    if let ItemState::AfterPub { added: a, .. } = &mut self.state {
-                        *a = cur_added;
-                    }
-                    return false;
-                }
-                if !(is_kw && self.start_item_from_kw(ident, true, cur_added)) {
+            ItemState::InAttr(mut a) => {
+                a.note_token(added);
+                self.state = ItemState::InAttr(a);
+            }
+            ItemState::AfterPub(mut p) => {
+                p.added |= added;
+                if p.vis_parens > 0 {
+                    self.state = ItemState::AfterPub(p);
+                } else if !(is_kw && self.start_item_from_kw(ident, true, p.added)) {
                     self.fail_or_reset();
                 }
             }
@@ -328,18 +327,22 @@ impl ForeignBlockTracker {
                 let step = f.on_ident(ident, after_apostrophe, is_kw, added);
                 return self.apply_step(ItemState::InFn(f), step);
             }
+            ItemState::InMacro(mut m) => {
+                let step = m.on_ident(after_apostrophe, added);
+                return self.apply_step(ItemState::InMacro(m), step);
+            }
             ItemState::InType {
                 added: prev_added,
                 saw_name,
             } => {
                 if saw_name || after_apostrophe || (is_kw && ident == "Self") {
                     self.fail_or_reset();
-                    return false;
+                } else {
+                    self.state = ItemState::InType {
+                        added: prev_added || added,
+                        saw_name: true,
+                    };
                 }
-                self.state = ItemState::InType {
-                    added: prev_added || added,
-                    saw_name: true,
-                };
             }
         }
         false
@@ -350,65 +353,41 @@ impl ForeignBlockTracker {
             return false;
         }
         match self.state {
-            ItemState::ExpectItem { has_outer_attr, .. } => {
+            ItemState::ExpectItem {
+                attr_added,
+                has_outer_attr,
+            } => {
                 if byte == b'}' && self.mode == TrackerMode::SpeculativeExtern {
                     if has_outer_attr {
                         self.invalid = true;
                     } else {
                         self.extern_open = false;
                     }
+                } else if byte == b':' && self.mode == TrackerMode::SpeculativeExtern {
+                    self.state =
+                        ItemState::InMacro(MacroDecl::from_leading_colon(attr_added || added));
                 } else if byte != b';' || has_outer_attr {
                     self.fail_or_reset();
                 }
                 false
             }
-            ItemState::InAttr {
-                mut bracket_depth,
-                is_inner,
-                mut attr_added,
-                has_outer_attr,
-            } => {
-                attr_added |= !is_inner && added;
-                if byte == b'[' {
-                    bracket_depth = bracket_depth.saturating_add(1);
-                } else if byte == b']' {
-                    bracket_depth = bracket_depth.saturating_sub(1);
-                }
-                self.state = if bracket_depth == 0 {
+            ItemState::InAttr(mut a) => {
+                self.state = if a.on_punct(byte, added) {
                     ItemState::ExpectItem {
-                        attr_added,
-                        has_outer_attr,
+                        attr_added: a.attr_added,
+                        has_outer_attr: a.has_outer_attr,
                     }
                 } else {
-                    ItemState::InAttr {
-                        bracket_depth,
-                        is_inner,
-                        attr_added,
-                        has_outer_attr,
-                    }
+                    ItemState::InAttr(a)
                 };
                 false
             }
-            ItemState::AfterPub {
-                mut vis_parens,
-                mut saw_vis,
-                added: prev_added,
-            } => {
-                let cur_added = prev_added || added;
-                if byte == b'(' && (vis_parens > 0 || !saw_vis) {
-                    vis_parens = vis_parens.saturating_add(1);
-                    saw_vis = true;
-                } else if byte == b')' && vis_parens > 0 {
-                    vis_parens -= 1;
-                } else if vis_parens == 0 {
+            ItemState::AfterPub(mut p) => {
+                if p.on_punct(byte, added) {
+                    self.state = ItemState::AfterPub(p);
+                } else {
                     self.fail_or_reset();
-                    return false;
                 }
-                self.state = ItemState::AfterPub {
-                    vis_parens,
-                    saw_vis,
-                    added: cur_added,
-                };
                 false
             }
             ItemState::ExpectFnOrStatic { .. } => {
@@ -422,6 +401,10 @@ impl ForeignBlockTracker {
             ItemState::InFn(mut f) => {
                 let step = f.on_punct(byte, added);
                 self.apply_step(ItemState::InFn(f), step)
+            }
+            ItemState::InMacro(mut m) => {
+                let step = m.on_punct(byte, added);
+                self.apply_step(ItemState::InMacro(m), step)
             }
             ItemState::InType {
                 added: prev_added,

@@ -1,4 +1,22 @@
 //! Deterministic zero-egress Rust extractor for `pr.v1` diffs and PR summaries.
+//!
+//! ## Fail-closed ambiguity policy on partial diffs
+//! Matching `src/cargo_ffi_scan.rs`, `pr.v1` `uses_unsafe_ffi` is a safety-critical
+//! fail-closed gate and the offline scanner receives only diff text (no full-file read).
+//! On partial mid-file unified hunks without full enclosing file context, two hunk forms
+//! are mathematically indistinguishable from the hunk text alone:
+//! 1. Speculative string-boundary continuations (e.g. `let s = "\n+[unsafe { 0 }];\n";`),
+//!    which can be either enclosed prose or a pre-hunk byte string indexed by `[unsafe { 0 }]`.
+//! 2. Omitted-opener bodiless declarations (e.g. `fn existing();\n+ fn added();\n}`, even
+//!    when a git hunk header displays `trait`, because a default trait method may legally
+//!    contain a nested `extern "C" { ... }` block), which can be either a trait method or
+//!    an omitted-opener foreign block.
+//!
+//! Any partial hunk lexically consistent with added `unsafe` or foreign FFI items returns
+//! `uses_unsafe_ffi: true` (preferring rare conservative false positives over false-clean
+//! escapes), while unambiguous safe hunks (plain enclosed prose `let s = "\n+unsafe {}\n";`,
+//! traits with `trait` opener in hunk/`&self`/`Self`/type generics/bodies/`async`/`const`,
+//! initialized statics, struct/enum fields, or full-file diffs starting at line 1) stay `false`.
 
 use std::collections::BTreeSet;
 
@@ -91,34 +109,19 @@ fn parse_hunk_new_start(header: &str) -> Option<usize> {
         .flatten()
 }
 
-enum HunkHeaderContext<'a> {
-    None,
-    ExternBlock(&'a str),
-    TraitBlock,
-}
-
-/// Inspect a git unified diff hunk header (`@@ -old +new @@ <ctx>`) to detect
-/// an enclosing `extern ... {` foreign block or an enclosing `trait` block.
-fn parse_hunk_header_context(header: &str) -> HunkHeaderContext<'_> {
-    let Some(rest) = header.strip_prefix("@@ ") else {
-        return HunkHeaderContext::None;
-    };
-    let Some(close) = rest.find("@@") else {
-        return HunkHeaderContext::None;
-    };
+/// Extract an enclosing `extern ... {` block header from a git unified diff hunk line
+/// (e.g. `@@ -40,3 +40,4 @@ extern "C" {`) so added items inside a foreign block whose
+/// opener fell above the hunk are still scanned as foreign declarations.
+fn parse_hunk_header_extern_context(header: &str) -> Option<&str> {
+    let rest = header.strip_prefix("@@ ")?;
+    let close = rest.find("@@")?;
     let ctx = rest[close + 2..].trim();
-    if ctx.is_empty() || (!ctx.contains("extern") && !ctx.contains("trait")) {
-        return HunkHeaderContext::None;
+    if ctx.is_empty() || !ctx.contains("extern") {
+        return None;
     }
     let mut lexer = RustDiffLexer::new();
     lexer.lex_line_with_flag(ctx, false);
-    if lexer.in_extern_block() {
-        HunkHeaderContext::ExternBlock(ctx)
-    } else if lexer.saw_trait_keyword() {
-        HunkHeaderContext::TraitBlock
-    } else {
-        HunkHeaderContext::None
-    }
+    lexer.in_extern_block().then_some(ctx)
 }
 
 fn detect_unsafe_ffi(text: &str) -> bool {
@@ -126,22 +129,15 @@ fn detect_unsafe_ffi(text: &str) -> bool {
     let mut raw_cargo = CargoTomlScanner::new();
     let mut in_unified_hunk = false;
     let mut hunk_starts_at_line_one = false;
-    let mut header_forbids_extern = false;
     let mut file_kind = DiffFileKind::Unknown;
     let mut hunk_post_lines: Vec<(bool, &str)> = Vec::new();
 
     for raw_line in text.lines() {
         if raw_line.starts_with("diff --git ") || raw_line.starts_with("+++ ") {
-            if flush_hunk(
-                &mut hunk_post_lines,
-                file_kind,
-                hunk_starts_at_line_one,
-                header_forbids_extern,
-            ) {
+            if flush_hunk(&mut hunk_post_lines, file_kind, hunk_starts_at_line_one) {
                 return true;
             }
             in_unified_hunk = false;
-            header_forbids_extern = false;
             raw_lexer = RustDiffLexer::new();
             raw_cargo = CargoTomlScanner::new();
             if let Some(kind) = parse_diff_file_kind(raw_line) {
@@ -153,23 +149,15 @@ fn detect_unsafe_ffi(text: &str) -> bool {
             continue;
         }
         if raw_line.starts_with("@@ ") {
-            if flush_hunk(
-                &mut hunk_post_lines,
-                file_kind,
-                hunk_starts_at_line_one,
-                header_forbids_extern,
-            ) {
+            if flush_hunk(&mut hunk_post_lines, file_kind, hunk_starts_at_line_one) {
                 return true;
             }
             in_unified_hunk = true;
             hunk_starts_at_line_one = parse_hunk_new_start(raw_line) == Some(1);
-            header_forbids_extern = false;
-            if matches!(file_kind, DiffFileKind::Rust | DiffFileKind::Unknown) {
-                match parse_hunk_header_context(raw_line) {
-                    HunkHeaderContext::ExternBlock(ctx) => hunk_post_lines.push((false, ctx)),
-                    HunkHeaderContext::TraitBlock => header_forbids_extern = true,
-                    HunkHeaderContext::None => {}
-                }
+            if matches!(file_kind, DiffFileKind::Rust | DiffFileKind::Unknown)
+                && let Some(header_ctx) = parse_hunk_header_extern_context(raw_line)
+            {
+                hunk_post_lines.push((false, header_ctx));
             }
             continue;
         }
@@ -201,12 +189,7 @@ fn detect_unsafe_ffi(text: &str) -> bool {
             }
         }
     }
-    flush_hunk(
-        &mut hunk_post_lines,
-        file_kind,
-        hunk_starts_at_line_one,
-        header_forbids_extern,
-    )
+    flush_hunk(&mut hunk_post_lines, file_kind, hunk_starts_at_line_one)
 }
 
 /// Evaluate a unified diff hunk's post-image (`' '` context + `'+'` added lines) using the
@@ -215,13 +198,11 @@ fn flush_hunk(
     hunk_post_lines: &mut Vec<(bool, &str)>,
     file_kind: DiffFileKind,
     starts_at_line_one: bool,
-    header_forbids_extern: bool,
 ) -> bool {
     if hunk_post_lines.is_empty() {
         return false;
     }
-    let allow_foreign_block =
-        matches!(file_kind, DiffFileKind::Rust | DiffFileKind::Unknown) && !header_forbids_extern;
+    let allow_foreign_block = matches!(file_kind, DiffFileKind::Rust | DiffFileKind::Unknown);
     let detected = match file_kind {
         DiffFileKind::CargoToml => scan_cargo_toml_hunk(hunk_post_lines, starts_at_line_one),
         DiffFileKind::CargoLock => scan_cargo_lock_hunk(hunk_post_lines, starts_at_line_one),
