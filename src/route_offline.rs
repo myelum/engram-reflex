@@ -3,11 +3,13 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::route::{PlaybookScore, PlaybookSpec, Tier};
+use crate::egress::check_no_egress_sentinel;
+use crate::route::{PlaybookScore, PlaybookSpec, RouteOptions, Tier};
 pub use crate::route_catalog::{
     DEFAULT_PLAYBOOKS_DIR, DEFAULT_ROLES_PATH, RoleEntry, RolePoolEntry, RolesCatalog,
     builtin_playbooks, load_playbooks, load_roles_catalog,
 };
+use crate::secret::expand_tilde;
 
 const STOP_WORDS: [&str; 24] = [
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "into", "is", "it", "of",
@@ -75,6 +77,27 @@ const UNSAFE_FFI_TERMS: [&str; 6] = [
     "extern \"system\"",
     "windows-sys",
 ];
+
+/// Inspect all file, directory, and target paths inside `RouteOptions` for `.engram/no-egress`
+/// at the public library boundary (P1-1), failing closed on indeterminate filesystem errors.
+pub(crate) fn check_route_options_no_egress(opts: &RouteOptions) -> Option<String> {
+    for path in [&opts.manifest_path, &opts.playbooks_dir, &opts.roles_path]
+        .into_iter()
+        .flatten()
+    {
+        let expanded = expand_tilde(&path.to_string_lossy());
+        if let Some(reason) = check_no_egress_sentinel(&expanded).offline_reason() {
+            return Some(reason);
+        }
+    }
+    for raw_target in &opts.paths {
+        let expanded = expand_tilde(raw_target);
+        if let Some(reason) = check_no_egress_sentinel(&expanded).offline_reason() {
+            return Some(reason);
+        }
+    }
+    None
+}
 
 /// Deterministic BM25 + tag/glob scorer returning scores on the `0.0..=3.0` scale.
 pub fn score_playbooks_offline(

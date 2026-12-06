@@ -1,19 +1,9 @@
 //! Spawn-time playbook, MCP profile, and model-tier router (`decide route`).
 //!
-//! Design invariants (D917, D918, D919, Architect Addendum):
-//! - Executes strictly once at subagent/atom spawn (never mutates mid-session `tools[]`).
-//! - Pinned strictly to `Provider::OpenRouter` `/api/alpha/decisions` (P2-12).
-//! - Online: ONE batched `/api/alpha/decisions` request (`liquid/d1.3-ultra` with automatic
-//!   429/5xx/transport failover to `perplexity/pplx-decider-v1.3:free`, shared `600ms` deadline):
-//!   - Independent `score` (0–3) questions across candidate playbooks -> top `0..=2` above
-//!     threshold (NEVER a single isolated `choice` softmax over playbooks).
-//!   - `noul` (`P(YES) >= 0.90`) questions for `elevated_safety_risk` and `requires_winvm`.
-//!   - Every requested answer (all scores + both safety `noul`s) must be present, right-typed,
-//!     and finite in range; invalid/missing safety answers conservatively raise `"safety_unverified"`.
-//! - Offline (`--offline`, `DECIDE_OFFLINE=1`, `.engram/no-egress`): zero sockets dialed;
-//!   deterministic `<20ms` Rust BM25 + keyword/tag scorer.
-//! - Fail-closed `roles.json` upward-only floor clamp: validates catalog/roles, evaluates
-//!   conditional `when` entries, and never downgrades safety domains or elevated roles.
+//! Executes strictly once at spawn (pinned to `Provider::OpenRouter`), sends ONE batched
+//! `score` (0–3) + `noul` (`P(YES) >= 0.90`) request (`liquid/d1.3-ultra` -> `pplx:free`,
+//! shared `600ms` deadline), falls back to deterministic BM25 offline, and clamps tiers
+//! strictly upward via `roles.json`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -25,8 +15,9 @@ use crate::param_profiles::{
     resolve_env_model_with,
 };
 use crate::route_offline::{
-    ClampContext, RolesCatalog, clamp_tier_upward, detect_deterministic_risk_flags, load_playbooks,
-    load_roles_catalog, score_playbooks_offline, select_mcp_profile,
+    ClampContext, RolesCatalog, check_route_options_no_egress, clamp_tier_upward,
+    detect_deterministic_risk_flags, load_playbooks, load_roles_catalog, score_playbooks_offline,
+    select_mcp_profile,
 };
 pub use crate::route_types::{
     PlaybookScore, PlaybookSpec, RouteBackend, RouteOptions, RouteResult, Tier,
@@ -103,7 +94,8 @@ pub fn route_with_catalogs(
         .unwrap_or(MAX_SELECTED_PLAYBOOKS)
         .min(MAX_SELECTED_PLAYBOOKS);
     let min_score = opts.min_score.unwrap_or(DEFAULT_ROUTE_MIN_SCORE);
-    let is_offline = client.is_offline() || opts.offline;
+    let is_offline =
+        client.is_offline() || opts.offline || check_route_options_no_egress(opts).is_some();
 
     let risk_flags = detect_deterministic_risk_flags(brief, &opts.paths, opts.role.as_deref());
 

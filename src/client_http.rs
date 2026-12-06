@@ -12,11 +12,13 @@ use crate::wire::{GeminiPayload, OpenRouterPayload, WireInput, extract_error_mes
 
 const USER_AGENT: &str = "decide-cli/1.0";
 
-/// Outcome of an OpenRouter `/api/v1/chat/completions` HTTP call.
+/// Outcome of an OpenRouter `/api/v1/chat/completions` HTTP call with parsed payload.
 ///
-/// Non-2xx error messages are decoded and scrubbed against the loaded secret while it is in scope.
-pub(crate) enum ChatHttpOutcome {
-    Success(Vec<u8>),
+/// Both non-2xx error messages AND HTTP-200 parse/schema errors are scrubbed against the
+/// loaded secret while it is still in scope (P1-2).
+pub(crate) enum ChatHttpOutcome<T> {
+    Parsed(T),
+    ParseError(String),
     HttpError { status: u16, message: String },
 }
 
@@ -143,14 +145,19 @@ pub(crate) fn remaining_before_deadline(
 }
 
 /// Execute an OpenRouter `/api/v1/chat/completions` POST, recomputing remaining deadline
-/// immediately before transport and decoding+redacting error messages while `api_key` is in scope.
-pub(crate) fn send_openrouter_chat(
+/// immediately before transport and decoding+redacting ALL error messages (both non-2xx
+/// HTTP errors and HTTP-200 parse/schema errors) while `api_key` is still in scope.
+pub(crate) fn send_openrouter_chat_parsed<T, F>(
     agent: &ureq::Agent,
     url: &str,
     api_key: &SecretString,
     body: &[u8],
     deadline: Instant,
-) -> Result<ChatHttpOutcome, (bool, String)> {
+    parser: F,
+) -> Result<ChatHttpOutcome<T>, (bool, String)>
+where
+    F: FnOnce(&[u8]) -> Result<T, String>,
+{
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err((true, "request timed out: deadline exhausted".to_owned()));
@@ -160,7 +167,13 @@ pub(crate) fn send_openrouter_chat(
         .map_err(|(retryable, err)| (retryable, redact_secrets(&err, &[api_key])))?;
 
     if (200..300).contains(&status) {
-        return Ok(ChatHttpOutcome::Success(raw_bytes));
+        return match parser(&raw_bytes) {
+            Ok(parsed) => Ok(ChatHttpOutcome::Parsed(parsed)),
+            Err(parse_err) => Ok(ChatHttpOutcome::ParseError(redact_secrets(
+                &parse_err,
+                &[api_key],
+            ))),
+        };
     }
     // Decode JSON escapes FIRST, then redact the loaded secret while it is still in scope.
     let decoded = extract_error_message(status, &raw_bytes);

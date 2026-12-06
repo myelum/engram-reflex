@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 pub(crate) use crate::client_http::{ChatHttpOutcome, is_retryable_status};
 use crate::client_http::{
     build_provider_call, elapsed_millis, error_response, offline_response, post_json,
-    remaining_before_deadline, resolve_api_key_for_url, send_openrouter_chat,
+    remaining_before_deadline, resolve_api_key_for_url, send_openrouter_chat_parsed,
 };
 use crate::config::{Config, Provider, offline_env_reason_with_env};
 use crate::egress::{check_no_egress_sentinel, validate_base_url_with_policy};
@@ -284,16 +284,18 @@ impl Client {
             .response
     }
 
-    /// Send a raw JSON body to OpenRouter `/api/v1/chat/completions` bounded by `deadline`.
-    ///
-    /// Enforces zero-egress policy *before* reading API keys or sockets, recomputes remaining
-    /// deadline right before transport (P2-1), disables redirects (P1-2), and decodes+scrubs
-    /// HTTP error messages while the secret is in scope so JSON-escaped key echoes cannot leak (P1-3).
-    pub(crate) fn post_openrouter_chat(
+    /// Send a raw JSON body to OpenRouter `/api/v1/chat/completions` bounded by `deadline`,
+    /// running `parser` while the loaded credential is still in scope so even HTTP-200
+    /// schema/parse errors are scrubbed before returning to the caller.
+    pub(crate) fn post_openrouter_chat_parsed<T, F>(
         &self,
         body: &[u8],
         deadline: Instant,
-    ) -> Result<ChatHttpOutcome, (bool, String)> {
+        parser: F,
+    ) -> Result<ChatHttpOutcome<T>, (bool, String)>
+    where
+        F: FnOnce(&[u8]) -> Result<T, String>,
+    {
         if let Some(reason) = self.effective_offline_reason() {
             return Err((false, reason));
         }
@@ -310,7 +312,7 @@ impl Client {
             &url,
         )
         .map_err(|err| (false, err))?;
-        send_openrouter_chat(&self.agent, &url, &api_key, body, deadline)
+        send_openrouter_chat_parsed(&self.agent, &url, &api_key, body, deadline, parser)
     }
 
     fn decide_attempt(&self, req: &DecisionRequest, deadline: Option<Instant>) -> AttemptOutcome {

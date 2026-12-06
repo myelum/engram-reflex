@@ -109,10 +109,11 @@ impl<'de> Visitor<'de> for FailureV1Visitor {
                     }
                     failing_test = Some(map.next_value()?);
                 }
-                other => {
-                    return Err(de::Error::unknown_field(
-                        other,
-                        &["error_code", "primary_file", "line_number", "failing_test"],
+                _ => {
+                    // Never interpolate arbitrary unknown field names verbatim into diagnostics
+                    // so a hostile gateway echoing a credential as a JSON key cannot disclose it.
+                    return Err(de::Error::custom(
+                        "unexpected unknown field in failure.v1; expected error_code, primary_file, line_number, failing_test",
                     ));
                 }
             }
@@ -237,7 +238,7 @@ pub(crate) enum TrustedStage0Outcome {
 /// Strictly parse and validate a trusted `engram-lens ci-slice` (`ir.v1`) envelope
 /// matching the exact producer contract (`engram-lens/src/ci_slice/envelope.rs`).
 pub(crate) fn parse_trusted_ci_slice_envelope(raw: &str) -> Result<TrustedStage0Outcome, String> {
-    let env: CiSliceEnvelopeWire = serde_json::from_str(raw.trim())
+    let mut env: CiSliceEnvelopeWire = serde_json::from_str(raw.trim())
         .map_err(|err| format!("invalid ci-slice ir.v1 envelope: {err}"))?;
     if env.schema != "ir.v1" {
         return Err(format!(
@@ -261,6 +262,12 @@ pub(crate) fn parse_trusted_ci_slice_envelope(raw: &str) -> Result<TrustedStage0
             "invalid ci-slice envelope: stats.truncated=true requires non-empty truncation_reasons"
                 .to_owned(),
         );
+    }
+    // Align with `engram-lens ci-slice` producer hints (e.g. `::error file=src/lib.rs,line=0::...`):
+    // normalize invalid zero line hints to `None` on unresolved envelopes while preserving strict
+    // validation on resolved envelopes and LLM outputs (P2-1).
+    if !env.stage0_resolved && env.failure.line_number == Some(0) {
+        env.failure.line_number = None;
     }
     env.failure.validate()?;
 

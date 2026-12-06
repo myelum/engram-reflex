@@ -21,8 +21,8 @@ use engram_reflex::{
     MAX_ROUTE_BRIEF_BYTES, Provider, Question, RerankResult, RolesCatalog, RouteBackend,
     RouteOptions, SecretString, SentinelCheck, Tier, WorkflowOptions, builtin_playbooks,
     check_no_egress_sentinel, extract, extract_failure_v1_offline, extract_pr_v1_offline,
-    load_roles_catalog, parse_strict_data, rerank_engram, route_with_catalogs, validate_base_url,
-    validate_base_url_with_policy,
+    load_roles_catalog, parse_strict_data, rerank_engram, route_atom, route_with_catalogs,
+    validate_base_url, validate_base_url_with_policy,
 };
 
 struct ZeroSocketProbe {
@@ -1348,4 +1348,288 @@ fn r2_p1_7_and_p2_1_warning_independent_failure_string_aware_unsafe_and_expired_
     );
     assert!(!out.response.ok);
     assert_eq!(probe.hits(), 0, "expired deadline must dial zero sockets");
+}
+
+// ---------- Terra R3 P1-1..P1-4 & P2-1 Regression Tests ----------
+
+#[test]
+fn r3_p1_1_library_route_enforces_sentinel_on_manifest_dir_roles_and_target_paths() {
+    let probe = ZeroSocketProbe::start();
+    let root = TempDir::new().expect("tempdir");
+    let protected = root.path().join("protected-repo");
+    let open_dir = root.path().join("open-repo");
+    std::fs::create_dir_all(protected.join(".git")).expect("prot git");
+    std::fs::create_dir_all(protected.join(".engram")).expect("engram");
+    std::fs::write(protected.join(".engram/no-egress"), "").expect("sentinel");
+    std::fs::create_dir_all(open_dir.join(".git")).expect("open git");
+
+    let prot_manifest = protected.join("route-manifest.json");
+    std::fs::write(
+        &prot_manifest,
+        json!([{"id":"threat-model","description":"Security threat model","tags":["security"]}])
+            .to_string(),
+    )
+    .expect("manifest");
+    let prot_pb_dir = protected.join("playbooks");
+    std::fs::create_dir_all(&prot_pb_dir).expect("pb dir");
+    std::fs::write(prot_pb_dir.join("threat-model.md"), "# Threat model\n").expect("pb md");
+    let prot_roles = protected.join("roles.json");
+    std::fs::write(&prot_roles, serde_json::to_string(&sample_roles()).unwrap()).expect("roles");
+    let open_roles = open_dir.join("roles.json");
+    std::fs::write(&open_roles, serde_json::to_string(&sample_roles()).unwrap())
+        .expect("open roles");
+
+    let live_client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(probe.url("/api/alpha/decisions"), probe.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new("or-key-123456"));
+
+    // 1. Protected manifest_path
+    let r1 = route_atom(
+        &live_client,
+        "Check security boundary",
+        &RouteOptions {
+            manifest_path: Some(prot_manifest),
+            roles_path: Some(open_roles.clone()),
+            ..RouteOptions::default()
+        },
+    )
+    .expect("manifest offline");
+    assert!(r1.offline);
+    assert_eq!(r1.backend, RouteBackend::OfflineRust);
+
+    // 2. Protected playbooks_dir
+    let r2 = route_atom(
+        &live_client,
+        "Check security boundary",
+        &RouteOptions {
+            playbooks_dir: Some(prot_pb_dir),
+            roles_path: Some(open_roles.clone()),
+            ..RouteOptions::default()
+        },
+    )
+    .expect("playbooks_dir offline");
+    assert!(r2.offline);
+
+    // 3. Protected roles_path
+    let r3 = route_atom(
+        &live_client,
+        "Check security boundary",
+        &RouteOptions {
+            roles_path: Some(prot_roles),
+            ..RouteOptions::default()
+        },
+    )
+    .expect("roles offline");
+    assert!(r3.offline);
+
+    // 4. Protected target path in `route_with_catalogs` (even nonexistent file)
+    let r4 = route_with_catalogs(
+        &live_client,
+        "Update internal module",
+        &builtin_playbooks(),
+        &sample_roles(),
+        &RouteOptions {
+            paths: vec![
+                protected
+                    .join("src/new_file.rs")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            ..RouteOptions::default()
+        },
+        Instant::now(),
+    )
+    .expect("target path offline");
+    assert!(r4.offline);
+    assert_eq!(probe.hits(), 0, "library route API must dial ZERO sockets");
+}
+
+#[test]
+fn r3_p1_2_http_200_schema_errors_and_short_keys_never_disclose_credential() {
+    // 1. Long secret returned as an unknown JSON key (literal & \u00XX-escaped) in HTTP 200
+    let long_secret = "or-hostile-key-echo-555";
+    let s1 = MockServer::start(2, move |idx, _path, _body| {
+        let content = if idx == 0 {
+            format!(
+                "{{\"error_code\":null,\"primary_file\":null,\"line_number\":null,\"failing_test\":null,\"{long_secret}\":1}}"
+            )
+        } else {
+            // \u0068 = 'h'
+            "{\"error_code\":null,\"primary_file\":null,\"line_number\":null,\"failing_test\":null,\"or-\\u0068ostile-key-echo-555\":1}".to_owned()
+        };
+        MockReply::json(
+            200,
+            json!({
+                "model": "openai/gpt-6-luna",
+                "choices": [{ "message": { "content": content } }]
+            }),
+        )
+    });
+    let c1 = Client::new(Config::default())
+        .expect("c1")
+        .with_endpoints(s1.url("/api/alpha/decisions"), s1.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new(long_secret));
+    for _ in 0..2 {
+        let err = extract(
+            &c1,
+            ExtractSchema::FailureV1,
+            "some log",
+            &ExtractOptions::default(),
+        )
+        .expect_err("must fail closed on unknown field");
+        assert!(
+            !err.contains(long_secret),
+            "HTTP 200 schema error disclosed secret: {err}"
+        );
+    }
+
+    // 2. Short (<6 byte) credential echoed in both HTTP 401 and malformed HTTP 200 JSON
+    let short_secret = "k123";
+    let s2 = MockServer::start(2, move |idx, _path, _body| {
+        if idx == 0 {
+            MockReply::json(
+                401,
+                json!({"error": {"message": format!("bad key {short_secret}")}}),
+            )
+        } else {
+            MockReply::json(
+                200,
+                json!({
+                    "model": "openai/gpt-6-luna",
+                    "choices": [{ "message": { "content": format!("{{\"touched_crates\":[\"{short_secret}\"],\"uses_unsafe_ffi\":\"{short_secret}\",\"requires_windows_test\":false,\"breaking_api_change\":false}}") } }]
+                }),
+            )
+        }
+    });
+    let c2 = Client::new(Config::default())
+        .expect("c2")
+        .with_endpoints(s2.url("/api/alpha/decisions"), s2.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new(short_secret));
+    let r_401 = extract(
+        &c2,
+        ExtractSchema::FailureV1,
+        "test result: ok. 1 passed; 0 failed;",
+        &ExtractOptions::default(),
+    )
+    .expect("fallback on 401");
+    assert!(
+        !r_401.error.as_deref().unwrap_or("").contains(short_secret),
+        "short secret leaked in 401 error: {:?}",
+        r_401.error
+    );
+    let err_200 = extract(
+        &c2,
+        ExtractSchema::PrV1,
+        "diff --git a/src/lib.rs b/src/lib.rs\n+fn x() {}\n",
+        &ExtractOptions::default(),
+    )
+    .expect_err("bad bool fails closed");
+    assert!(
+        !err_200.contains(short_secret),
+        "short secret leaked in HTTP 200 parse error: {err_200}"
+    );
+}
+
+#[test]
+fn r3_p1_3_cross_line_stateful_rust_tokenizer_unsafe_and_safe_cases() {
+    for unsafe_diff in [
+        "+unsafe\n+{\n+    raw();\n+}\n",
+        "+unsafe /* comment */ fn do_it() {}\n",
+        "+unsafe\n+/* outer /* nested */ still comment */\n+impl Send for Handle {}\n",
+        "+unsafe\n+trait RawMarker {}\n",
+        "+unsafe\n+extern \"C\" {\n+    fn c_call();\n+}\n",
+        "+let u = \"http://example.com\"; unsafe{ foo() }\n",
+        "+#[link(name = \"kernel32\")]\n",
+    ] {
+        let pr = extract_pr_v1_offline(unsafe_diff).expect("pr parse");
+        assert!(
+            pr.uses_unsafe_ffi,
+            "must detect unsafe/FFI in:\n{unsafe_diff}"
+        );
+    }
+
+    for safe_diff in [
+        "+let s = \"unsafe { foo() }\";\n",
+        "+let b = b\"unsafe fn bar() {}\";\n",
+        "+let r = r#\"unsafe {\n+    impl Send for Foo {}\n+}\"#;\n",
+        "+let br = br#\"unsafe trait Bad {}\"#;\n",
+        "+fn my_unsafe_fn() {}\n",
+        "+/* unsafe { /* nested */ fn hidden() {} } */\n+fn safe_fn() {}\n",
+    ] {
+        let pr = extract_pr_v1_offline(safe_diff).expect("pr parse");
+        assert!(
+            !pr.uses_unsafe_ffi,
+            "must NOT false-positive on:\n{safe_diff}"
+        );
+    }
+}
+
+#[test]
+fn r3_p1_4_standalone_and_warning_prefixed_failure_lines_fail_closed() {
+    for failing_log in [
+        "| linker failed\n",
+        "= note: undefined reference to `missing_sym`\n",
+        "warning: unused variable: `x`\n  --> src/lib.rs:10:9\n= note: undefined reference to `foo`\n",
+        "warning: unused variable: `x`\n  --> src/lib.rs:10:9\n| linker failed\n",
+        "::error file=src/lib.rs,line=0::boom\n",
+    ] {
+        assert!(
+            extract_failure_v1_offline(failing_log).is_err(),
+            "must fail closed on unresolved failure evidence:\n{failing_log}"
+        );
+    }
+}
+
+#[test]
+fn r3_p2_1_producer_emitted_ir_v1_with_line_zero_accepted_when_unresolved() {
+    // Authentic `engram-lens ci-slice --format ir` output for `::error file=src/lib.rs,line=0::boom`
+    let producer_fixture = r#"{"schema":"ir.v1","stage0_resolved":false,"outcome":"failure","failure":{"error_code":null,"primary_file":"src/lib.rs","line_number":0,"failing_test":null},"stats":{"input_lines":1,"input_bytes":37,"kept_lines":1,"kept_bytes":36,"dropped_lines":0,"ansi_stripped":false,"truncated":false,"truncation_reasons":[],"approx_raw_tokens":10,"approx_emitted_tokens":146,"input_sha256":"ad671230c04c6f5254bb17cc131dbb52ca1ce6c0c85d66532e5add0fd75e99a9"},"anchors":[{"kind":"gha_error","line":1,"text":"::error file=src/lib.rs,line=0::boom"}],"window":"::error file=src/lib.rs,line=0::boom"}"#;
+
+    let server = MockServer::start(1, |_idx, _path, _body| {
+        MockReply::json(
+            200,
+            json!({
+                "model": "openai/gpt-6-luna",
+                "choices": [{
+                    "message": {
+                        "content": "{\"error_code\":null,\"primary_file\":\"src/lib.rs\",\"line_number\":null,\"failing_test\":null}"
+                    }
+                }]
+            }),
+        )
+    });
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(server.url("/api/alpha/decisions"), server.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new("or-key-123456"));
+
+    let res = extract(
+        &client,
+        ExtractSchema::FailureV1,
+        producer_fixture,
+        &ExtractOptions {
+            from_ci_slice: true,
+            ..ExtractOptions::default()
+        },
+    )
+    .expect("unresolved producer line_number=0 normalized and extracted");
+    assert_eq!(res.backend, ExtractBackend::OpenrouterZdr);
+    assert!(!res.stage0_resolved);
+
+    // Resolved envelope with `line_number: 0` MUST still be rejected strictly!
+    let resolved_zero =
+        producer_fixture.replace("\"stage0_resolved\":false", "\"stage0_resolved\":true");
+    assert!(
+        extract(
+            &client,
+            ExtractSchema::FailureV1,
+            &resolved_zero,
+            &ExtractOptions {
+                from_ci_slice: true,
+                ..ExtractOptions::default()
+            }
+        )
+        .is_err()
+    );
 }

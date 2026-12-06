@@ -92,15 +92,14 @@ pub fn extract_failure_v1_offline(raw: &str) -> Result<FailureV1, String> {
             in_error_block = true;
             in_warning_block = false;
             saw_failure_evidence = true;
-        } else if !is_warning_continuation_line(trimmed) && has_unresolved_failure_evidence(trimmed)
-        {
-            // Detect failure lines independently of warning-block state so a preceding
-            // `warning:` block can never swallow a subsequent `linker failed` / crash line.
+        } else if has_unresolved_failure_evidence(trimmed) {
+            // Detect real failure markers regardless of warning-block state or prefixes
+            // like `| linker failed` or `= note: undefined reference to ...` (P1-4).
             saw_failure_evidence = true;
             in_warning_block = false;
             in_error_block = true;
-        }
-        if in_warning_block {
+        } else if in_warning_block {
+            // Only skip non-failure continuation lines while actually inside a warning block.
             continue;
         }
 
@@ -192,16 +191,10 @@ fn is_warning_header(trimmed: &str) -> bool {
     trimmed.starts_with("warning:") || trimmed.starts_with("warning[")
 }
 
-fn is_warning_continuation_line(trimmed: &str) -> bool {
-    trimmed.starts_with("--> ")
-        || trimmed.starts_with('|')
-        || trimmed.starts_with("= note:")
-        || trimmed.starts_with("= help:")
-}
-
 fn is_error_or_failure_header(trimmed: &str) -> bool {
     trimmed.starts_with("error[")
         || trimmed.starts_with("error:")
+        || trimmed.starts_with("::error ")
         || trimmed.starts_with("fatal:")
         || trimmed.contains("panicked at")
         || trimmed.starts_with("FAIL [")

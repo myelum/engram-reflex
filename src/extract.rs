@@ -317,13 +317,13 @@ fn call_openrouter_extract(
     })?;
 
     match client
-        .post_openrouter_chat(&body, deadline)
+        .post_openrouter_chat_parsed(&body, deadline, |raw_bytes| {
+            parse_chat_completion_strict(schema, model, raw_bytes)
+        })
         .map_err(|(retryable, message)| CallFailure::Upstream { retryable, message })?
     {
-        ChatHttpOutcome::Success(raw_bytes) => {
-            parse_chat_completion_strict(schema, model, &raw_bytes)
-                .map_err(CallFailure::SchemaInvalid)
-        }
+        ChatHttpOutcome::Parsed(parsed) => Ok(parsed),
+        ChatHttpOutcome::ParseError(err) => Err(CallFailure::SchemaInvalid(err)),
         ChatHttpOutcome::HttpError { status, message } => Err(CallFailure::Upstream {
             retryable: is_retryable_status(Some(status)),
             message,
