@@ -1,5 +1,5 @@
-//! Zero-egress sentinel enforcement (lexical + canonical ancestry, fail-closed on FS errors)
-//! and structural `DECIDE_BASE_URL` host/scheme validation.
+//! Zero-egress sentinel enforcement (OS-accurate symlink-before-`..` + lexical ancestry,
+//! fail-closed on FS errors) and structural `DECIDE_BASE_URL` host/scheme validation.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -14,14 +14,17 @@ pub const DECIDE_CUSTOM_API_KEY_ENV: &str = "DECIDE_CUSTOM_API_KEY";
 /// Trusted default OpenRouter hosts allowed without custom-gateway opt-in.
 const TRUSTED_OPENROUTER_HOSTS: [&str; 2] = ["openrouter.ai", "api.openrouter.ai"];
 
-/// Result of checking a path's lexical and canonical ancestry for `.engram/no-egress`.
+/// Maximum symlink hops followed during filesystem-aware path resolution (matches Linux SYMLOOP_MAX).
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Result of checking a path's OS-resolved and lexical ancestry for `.engram/no-egress`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SentinelCheck {
     /// A `.engram/no-egress` sentinel was found at the given path.
     Found(PathBuf),
-    /// Filesystem metadata or canonicalization failed with an indeterminate error (fail closed!).
+    /// Filesystem metadata, symlink resolution, or CWD lookup failed (fail closed!).
     Indeterminate { path: PathBuf, reason: String },
-    /// Both lexical and canonical ancestry up to `.git` root were verified clear.
+    /// Both OS-resolved and lexical ancestry up to `.git` root were verified clear.
     Clear,
 }
 
@@ -50,15 +53,16 @@ impl SentinelCheck {
     }
 }
 
-/// Check BOTH lexical ancestry and resolved/canonicalized ancestry of `start_path`
-/// (including nonexistent target paths via their existing parent ancestors) for
-/// `.engram/no-egress`, stopping at each `.git` root and failing closed on I/O errors.
+/// Check BOTH OS-accurate component-by-component resolved ancestry (following symlinks
+/// *before* collapsing `..`) AND lexical ancestry of `start_path` (including nonexistent
+/// target paths via existing ancestors) for `.engram/no-egress`, stopping at `.git` root
+/// and failing closed on indeterminate filesystem errors.
 pub fn check_no_egress_sentinel(start_path: &Path) -> SentinelCheck {
-    let abs = if start_path.is_absolute() {
-        normalize_lexical(start_path)
+    let raw_abs = if start_path.is_absolute() {
+        start_path.to_path_buf()
     } else {
         match std::env::current_dir() {
-            Ok(cwd) => normalize_lexical(&cwd.join(start_path)),
+            Ok(cwd) => cwd.join(start_path),
             Err(err) => {
                 return SentinelCheck::Indeterminate {
                     path: start_path.to_path_buf(),
@@ -68,57 +72,31 @@ pub fn check_no_egress_sentinel(start_path: &Path) -> SentinelCheck {
         }
     };
 
-    match walk_ancestors_for_sentinel(&abs) {
+    // 1. Check lexical normalized ancestry (protects symlinks located inside a protected repo
+    //    pointing outward to an unprotected directory).
+    let lexical = normalize_lexical(&raw_abs);
+    match walk_ancestors_for_sentinel(&lexical) {
         SentinelCheck::Clear => {}
         triggered => return triggered,
     }
 
-    // Also inspect canonicalized ancestry of the deepest existing ancestor so symlinks
-    // pointing into or out of a protected repo can never bypass `.engram/no-egress`.
-    for cand in abs.ancestors() {
-        match fs::symlink_metadata(cand) {
-            Ok(meta) => {
-                match fs::canonicalize(cand) {
-                    Ok(canon) => {
-                        if canon != cand {
-                            let res = walk_ancestors_for_sentinel(&canon);
-                            if res != SentinelCheck::Clear {
-                                return res;
-                            }
-                        }
-                    }
-                    Err(err) if is_absent_error(&err) => {
-                        // Dangling symlink: also check the raw link target lexically.
-                        if meta.file_type().is_symlink()
-                            && let Ok(target) = fs::read_link(cand)
-                        {
-                            let resolved_target = if target.is_absolute() {
-                                normalize_lexical(&target)
-                            } else {
-                                normalize_lexical(&cand.parent().unwrap_or(cand).join(target))
-                            };
-                            let res = walk_ancestors_for_sentinel(&resolved_target);
-                            if res != SentinelCheck::Clear {
-                                return res;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        return SentinelCheck::Indeterminate {
-                            path: cand.to_path_buf(),
-                            reason: err.to_string(),
-                        };
-                    }
-                }
-                break;
-            }
-            Err(err) if is_absent_error(&err) => continue,
-            Err(err) => {
-                return SentinelCheck::Indeterminate {
-                    path: cand.to_path_buf(),
-                    reason: err.to_string(),
-                };
-            }
+    // 2. Perform OS-accurate component-by-component resolution following symlinks BEFORE `..`
+    //    (protects `/outside/link/../secret` where `link -> /protected/subdir`), checking every
+    //    intermediate symlink target and final resolved path.
+    let mut hops = 0usize;
+    let mut visited_points = Vec::new();
+    let fs_resolved = match resolve_fs_aware(&raw_abs, &mut hops, &mut visited_points) {
+        Ok(resolved) => resolved,
+        Err((path, reason)) => return SentinelCheck::Indeterminate { path, reason },
+    };
+
+    for candidate in visited_points
+        .into_iter()
+        .chain(std::iter::once(fs_resolved))
+    {
+        match walk_ancestors_for_sentinel(&candidate) {
+            SentinelCheck::Clear => {}
+            triggered => return triggered,
         }
     }
 
@@ -131,8 +109,57 @@ pub fn find_no_egress_sentinel(start_dir: &Path) -> Option<PathBuf> {
     check_no_egress_sentinel(start_dir).triggered_path()
 }
 
+fn resolve_fs_aware(
+    path: &Path,
+    hops: &mut usize,
+    visited: &mut Vec<PathBuf>,
+) -> Result<PathBuf, (PathBuf, String)> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cur.as_os_str().is_empty() {
+                    visited.push(cur.clone());
+                }
+                let _ = cur.pop();
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        *hops += 1;
+                        if *hops > MAX_SYMLINK_HOPS {
+                            return Err((cur, "symlink loop detected (too many hops)".to_owned()));
+                        }
+                        visited.push(cur.clone());
+                        let target = fs::read_link(&cur)
+                            .map_err(|err| (cur.clone(), format!("read_link failed: {err}")))?;
+                        let next_path = if target.is_absolute() {
+                            target
+                        } else {
+                            cur.parent().unwrap_or_else(|| Path::new("")).join(target)
+                        };
+                        cur = resolve_fs_aware(&next_path, hops, visited)?;
+                        visited.push(cur.clone());
+                    }
+                    Ok(_) => {}
+                    Err(err) if is_absent_error(&err) => {}
+                    Err(err) => return Err((cur, err.to_string())),
+                }
+            }
+        }
+    }
+    Ok(cur)
+}
+
 fn walk_ancestors_for_sentinel(start: &Path) -> SentinelCheck {
     for dir in start.ancestors() {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
         let sentinel = dir.join(".engram").join("no-egress");
         match fs::symlink_metadata(&sentinel) {
             Ok(_) => return SentinelCheck::Found(sentinel),

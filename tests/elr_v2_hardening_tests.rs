@@ -16,12 +16,13 @@ use tempfile::TempDir;
 use engram_reflex::{
     Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, DECIDE_BASE_URL_ENV,
     DECIDE_CUSTOM_API_KEY_ENV, DECIDE_OFFLINE_ENV, DEFAULT_EXTRACT_FALLBACK_MODEL,
-    DEFAULT_RERANK_FALLBACK_MODEL, DEFAULT_RERANK_MODEL, DEFAULT_ROUTE_MODEL, ExtractBackend,
-    ExtractOptions, ExtractSchema, ExtractedData, MAX_EXTRACT_RAW_BYTES, MAX_ROUTE_BRIEF_BYTES,
-    Provider, RerankResult, RolesCatalog, RouteBackend, RouteOptions, SecretString, SentinelCheck,
-    Tier, WorkflowOptions, builtin_playbooks, check_no_egress_sentinel, extract,
-    extract_failure_v1_offline, extract_pr_v1_offline, load_roles_catalog, parse_strict_data,
-    rerank_engram, route_with_catalogs, validate_base_url, validate_base_url_with_policy,
+    DEFAULT_RERANK_FALLBACK_MODEL, DEFAULT_RERANK_MODEL, DEFAULT_ROUTE_MODEL, DecisionRequest,
+    ExtractBackend, ExtractOptions, ExtractSchema, ExtractedData, MAX_EXTRACT_RAW_BYTES,
+    MAX_ROUTE_BRIEF_BYTES, Provider, Question, RerankResult, RolesCatalog, RouteBackend,
+    RouteOptions, SecretString, SentinelCheck, Tier, WorkflowOptions, builtin_playbooks,
+    check_no_egress_sentinel, extract, extract_failure_v1_offline, extract_pr_v1_offline,
+    load_roles_catalog, parse_strict_data, rerank_engram, route_with_catalogs, validate_base_url,
+    validate_base_url_with_policy,
 };
 
 struct ZeroSocketProbe {
@@ -480,6 +481,38 @@ fn p1_3_extract_redacts_api_key_echoed_in_direct_and_failover_http_errors() {
     assert!(e2.contains("[REDACTED]"));
 }
 
+fn make_full_ir_v1(
+    stage0_resolved: bool,
+    outcome: &str,
+    failure: Value,
+    truncated: bool,
+    window: &str,
+) -> String {
+    let reasons: Vec<&str> = if truncated { vec!["window"] } else { vec![] };
+    json!({
+        "schema": "ir.v1",
+        "stage0_resolved": stage0_resolved,
+        "outcome": outcome,
+        "failure": failure,
+        "stats": {
+            "input_lines": 20,
+            "input_bytes": window.len(),
+            "kept_lines": 10,
+            "kept_bytes": window.len(),
+            "dropped_lines": 10,
+            "ansi_stripped": false,
+            "truncated": truncated,
+            "truncation_reasons": reasons,
+            "approx_raw_tokens": 50,
+            "approx_emitted_tokens": 25,
+            "input_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        },
+        "anchors": [],
+        "window": window
+    })
+    .to_string()
+}
+
 // ---------- P1-4 & P1-5: Stage-0 provenance boundary + required nullable keys ----------
 
 #[test]
@@ -508,15 +541,13 @@ fn p1_4_and_p1_5_untrusted_stage0_ignored_and_missing_failure_keys_rejected() {
     assert!(!res.stage0_resolved);
 
     // P1-4: With `from_ci_slice: true`, `stats.truncated: true` MUST NOT short-circuit!
-    let truncated_env = json!({
-        "schema": "ir.v1",
-        "stage0_resolved": true,
-        "outcome": "clean",
-        "failure": { "error_code": null, "primary_file": null, "line_number": null, "failing_test": null },
-        "stats": { "truncated": true },
-        "window": "error[E0308]: real error\n--> crates/a/src/lib.rs:12:5\n"
-    })
-    .to_string();
+    let truncated_env = make_full_ir_v1(
+        true,
+        "clean",
+        json!({ "error_code": null, "primary_file": null, "line_number": null, "failing_test": null }),
+        true,
+        "error[E0308]: real error\n--> crates/a/src/lib.rs:12:5\n",
+    );
     let trunc_res = extract(
         &client,
         ExtractSchema::FailureV1,
@@ -542,15 +573,13 @@ fn p1_4_and_p1_5_untrusted_stage0_ignored_and_missing_failure_keys_rejected() {
             parse_strict_data(ExtractSchema::FailureV1, bad).is_err(),
             "missing-key payload must be rejected: {bad}"
         );
-        let stage0_missing = json!({
-            "schema": "ir.v1",
-            "stage0_resolved": true,
-            "outcome": "clean",
-            "failure": serde_json::from_str::<Value>(bad).unwrap(),
-            "stats": { "truncated": false },
-            "window": ""
-        })
-        .to_string();
+        let stage0_missing = make_full_ir_v1(
+            true,
+            "clean",
+            serde_json::from_str::<Value>(bad).unwrap(),
+            false,
+            "",
+        );
         assert!(
             extract(
                 &client,
@@ -934,4 +963,389 @@ fn p2_12_route_pins_openrouter_even_when_config_defaults_to_gemini() {
         "route must never touch Gemini endpoint"
     );
     let _ = ExtractedData::Failure(Default::default());
+}
+
+// ---------- Terra R2 P1-1..P1-7 & P2-1 Regression Tests ----------
+
+#[cfg(unix)]
+#[test]
+fn r2_p1_1_symlink_before_dotdot_resolves_through_protected_repo() {
+    use std::os::unix::fs::symlink;
+    let root = TempDir::new().expect("tempdir");
+    let outside = root.path().join("outside");
+    let protected = root.path().join("protected");
+    let protected_sub = protected.join("subdir");
+    std::fs::create_dir_all(outside.join(".git")).expect("outside git");
+    std::fs::create_dir_all(protected.join(".git")).expect("prot git");
+    std::fs::create_dir_all(protected.join(".engram")).expect("engram");
+    std::fs::write(protected.join(".engram/no-egress"), "").expect("sentinel");
+    std::fs::create_dir_all(&protected_sub).expect("subdir");
+    std::fs::write(protected.join("secret.txt"), "top-secret").expect("secret");
+
+    // `/outside/link` -> `/protected/subdir`, so `/outside/link/../secret.txt` resolves
+    // to `/protected/secret.txt` on the OS (must NOT collapse `..` lexically first!).
+    let link = outside.join("link");
+    symlink(&protected_sub, &link).expect("symlink");
+    let tricky = link.join("..").join("secret.txt");
+    assert!(
+        matches!(check_no_egress_sentinel(&tricky), SentinelCheck::Found(_)),
+        "symlink-before-.. must detect protected sentinel: {}",
+        tricky.display()
+    );
+}
+
+#[test]
+fn r2_p1_1_library_client_enforces_env_and_sentinel_even_after_with_offline_false() {
+    let root = TempDir::new().expect("tempdir");
+    let protected = root.path().join("prot");
+    std::fs::create_dir_all(protected.join(".git")).expect("git");
+    std::fs::create_dir_all(protected.join(".engram")).expect("engram");
+    std::fs::write(protected.join(".engram/no-egress"), "").expect("sentinel");
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_offline(false);
+
+    // DECIDE_OFFLINE=1 cannot be bypassed by `with_offline(false)`
+    let env_reason = client.effective_offline_reason_with(
+        |name| (name == DECIDE_OFFLINE_ENV).then(|| "1".to_owned()),
+        Some(root.path()),
+    );
+    assert!(env_reason.is_some());
+
+    // CWD `.engram/no-egress` sentinel cannot be bypassed by `with_offline(false)`
+    let cwd_reason = client.effective_offline_reason_with(|_| None, Some(&protected));
+    assert!(cwd_reason.is_some());
+
+    // Direct library `decide()` with media path inside protected repo dials ZERO sockets.
+    let probe = ZeroSocketProbe::start();
+    let img = protected.join("shot.png");
+    std::fs::write(&img, [0x89, b'P', b'N', b'G']).expect("png");
+    let live_client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(probe.url("/api/alpha/decisions"), probe.url("/gemini"))
+        .with_api_key(Provider::Gemini, SecretString::new("gem-key-123456"));
+    let mut questions = std::collections::BTreeMap::new();
+    questions.insert("ok".to_owned(), Question::noul("Is ok?"));
+    let resp = live_client.decide(&DecisionRequest {
+        text: "check".to_owned(),
+        media_paths: vec![img],
+        questions,
+        ..DecisionRequest::default()
+    });
+    assert!(resp.offline);
+    assert_eq!(probe.hits(), 0);
+}
+
+#[test]
+fn r2_p1_2_http_redirects_disabled_for_openrouter_and_gemini() {
+    let target_probe = ZeroSocketProbe::start();
+    let target_url = target_probe.url("/steal");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirector");
+    let addr = listener.local_addr().expect("addr");
+    let redirect_handle = thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = read_http_req(&mut stream);
+            let raw = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(raw.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(
+            format!("http://{addr}/api/alpha/decisions"),
+            format!("http://{addr}/gemini"),
+        )
+        .with_api_key(Provider::OpenRouter, SecretString::new("or-key-123456"))
+        .with_api_key(Provider::Gemini, SecretString::new("gem-key-123456"));
+
+    let mut questions = std::collections::BTreeMap::new();
+    questions.insert("ok".to_owned(), Question::noul("Ok?"));
+    let or_resp = client.decide(&DecisionRequest {
+        text: "hello".to_owned(),
+        questions: questions.clone(),
+        provider: Some(Provider::OpenRouter),
+        ..DecisionRequest::default()
+    });
+    assert!(!or_resp.ok);
+    assert!(or_resp.error.as_deref().unwrap_or("").contains("HTTP 302"));
+
+    let gem_resp = client.decide(&DecisionRequest {
+        text: "hello".to_owned(),
+        questions,
+        provider: Some(Provider::Gemini),
+        ..DecisionRequest::default()
+    });
+    assert!(!gem_resp.ok);
+    assert!(gem_resp.error.as_deref().unwrap_or("").contains("HTTP 302"));
+
+    let _ = redirect_handle.join();
+    assert_eq!(
+        target_probe.hits(),
+        0,
+        "redirects must NEVER be followed to another host/scheme"
+    );
+}
+
+#[test]
+fn r2_p1_3_json_escaped_api_key_in_chat_error_is_redacted_direct_and_failover() {
+    let secret = "or-secret-key-987654";
+    // JSON-escape the 's' (\u0073) so raw bytes do NOT contain the literal substring!
+    let escaped_body_401 = r#"{"error":{"message":"invalid bearer or-\u0073ecret-key-987654"}}"#;
+    let escaped_body_429 = r#"{"error":{"message":"429 for or-\u0073ecret-key-987654"}}"#;
+
+    let s1 = MockServer::start(1, move |_idx, _path, _body| MockReply {
+        status: 401,
+        body: escaped_body_401.to_owned(),
+        delay: Duration::ZERO,
+    });
+    let c1 = Client::new(Config::default())
+        .expect("c1")
+        .with_endpoints(s1.url("/api/alpha/decisions"), s1.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new(secret));
+    let r1 = extract(
+        &c1,
+        ExtractSchema::FailureV1,
+        "test result: ok. 1 passed; 0 failed;",
+        &ExtractOptions::default(),
+    )
+    .expect("fallback on 401");
+    let e1 = r1.error.as_deref().unwrap_or("");
+    assert!(!e1.contains(secret), "escaped secret leaked in 401: {e1}");
+    assert!(e1.contains("[REDACTED]"));
+
+    let s2 = MockServer::start(2, move |idx, _path, _body| {
+        if idx == 0 {
+            MockReply {
+                status: 429,
+                body: escaped_body_429.to_owned(),
+                delay: Duration::ZERO,
+            }
+        } else {
+            MockReply::json(
+                200,
+                json!({
+                    "model": DEFAULT_EXTRACT_FALLBACK_MODEL,
+                    "choices": [{"message": {"content": "{\"error_code\":null,\"primary_file\":null,\"line_number\":null,\"failing_test\":null}"}}]
+                }),
+            )
+        }
+    });
+    let c2 = Client::new(Config::default())
+        .expect("c2")
+        .with_endpoints(s2.url("/api/alpha/decisions"), s2.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new(secret));
+    let r2 = extract(
+        &c2,
+        ExtractSchema::FailureV1,
+        "test result: ok. 1 passed; 0 failed;",
+        &ExtractOptions::default(),
+    )
+    .expect("failover 200");
+    let e2 = r2.error.as_deref().unwrap_or("");
+    assert!(!e2.contains(secret), "escaped secret leaked in 429: {e2}");
+    assert!(e2.contains("[REDACTED]"));
+}
+
+#[test]
+fn r2_p1_4_truncated_stage0_failure_cannot_become_clean_all_null() {
+    let client = Client::new(Config {
+        offline: true,
+        ..Config::default()
+    })
+    .expect("client");
+
+    // Envelope declares outcome="failure", truncated=true, but window only contains a passing line!
+    let truncated_failure = make_full_ir_v1(
+        true,
+        "failure",
+        json!({
+            "error_code": "E0308",
+            "primary_file": "src/lib.rs",
+            "line_number": 10,
+            "failing_test": null
+        }),
+        true,
+        "test result: ok. 1 passed; 0 failed;\n",
+    );
+    let err = extract(
+        &client,
+        ExtractSchema::FailureV1,
+        &truncated_failure,
+        &ExtractOptions {
+            from_ci_slice: true,
+            ..ExtractOptions::default()
+        },
+    )
+    .expect_err("truncated Stage-0 failure must NEVER return all-null clean");
+    assert!(err.contains("outcome=\"failure\""));
+
+    // Unresolved envelope with outcome="clean" and non-null failure is inconsistent -> Err
+    let bad_clean = make_full_ir_v1(
+        false,
+        "clean",
+        json!({
+            "error_code": "E0308",
+            "primary_file": null,
+            "line_number": null,
+            "failing_test": null
+        }),
+        false,
+        "some text",
+    );
+    assert!(
+        extract(
+            &client,
+            ExtractSchema::FailureV1,
+            &bad_clean,
+            &ExtractOptions {
+                from_ci_slice: true,
+                ..ExtractOptions::default()
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn r2_p1_5_unknown_when_condition_fails_conservative_and_empty_when_rejected() {
+    let bad_empty_when: RolesCatalog = serde_json::from_value(json!({
+        "roles": {
+            "reviewer": {
+                "pool": [
+                    { "effort": "medium" },
+                    { "effort": "xhigh", "when": "   " }
+                ]
+            }
+        }
+    }))
+    .expect("parse");
+    assert!(bad_empty_when.validate().is_err());
+
+    let unknown_when_roles: RolesCatalog = serde_json::from_value(json!({
+        "roles": {
+            "reviewer": {
+                "pool": [
+                    { "effort": "medium" },
+                    { "effort": "xhigh", "when": "unrecognized_release_gate" }
+                ],
+                "efforts": ["medium", "high", "xhigh"]
+            }
+        }
+    }))
+    .expect("parse");
+    let offline = Client::new(Config {
+        offline: true,
+        ..Config::default()
+    })
+    .expect("offline");
+
+    let routed = route_with_catalogs(
+        &offline,
+        "Routine review",
+        &builtin_playbooks(),
+        &unknown_when_roles,
+        &RouteOptions {
+            role: Some("reviewer".to_owned()),
+            ..RouteOptions::default()
+        },
+        Instant::now(),
+    )
+    .expect("conservative clamp");
+    assert_eq!(routed.recommended_tier, Tier::XHigh);
+    assert!(routed.floor_applied);
+}
+
+#[test]
+fn r2_p1_6_wire_normalization_and_missing_answers_raise_conservative_high_floor() {
+    let playbooks = builtin_playbooks();
+    for bad_reply in [
+        // Wrong-type `noul` string -> fails inside `parse_success`
+        json!({
+            "model": DEFAULT_ROUTE_MODEL,
+            "answers": {
+                "elevated_safety_risk": { "type": "noul", "noul": "not-a-number" }
+            }
+        }),
+        // Missing `answers` object -> fails inside `parse_success`
+        json!({ "model": DEFAULT_ROUTE_MODEL }),
+    ] {
+        let server = MockServer::start(1, move |_idx, _path, _body| {
+            MockReply::json(200, bad_reply.clone())
+        });
+        let client = Client::new(Config::default())
+            .expect("client")
+            .with_endpoints(server.url("/api/alpha/decisions"), server.url("/gemini"))
+            .with_api_key(Provider::OpenRouter, SecretString::new("or-key-123456"));
+
+        let res = route_with_catalogs(
+            &client,
+            "Rename internal variable",
+            &playbooks,
+            &sample_roles(),
+            &RouteOptions {
+                role: Some("researcher".to_owned()),
+                ..RouteOptions::default()
+            },
+            Instant::now(),
+        )
+        .expect("conservative fallback");
+        assert!(res.fallback_used);
+        assert!(res.risk_flags.contains(&"safety_unverified".to_owned()));
+        assert_eq!(res.recommended_tier, Tier::High);
+        assert!(res.floor_applied);
+    }
+}
+
+#[test]
+fn r2_p1_7_and_p2_1_warning_independent_failure_string_aware_unsafe_and_expired_deadline() {
+    // Warning block MUST NOT swallow a following `linker failed` line without a blank line!
+    let warn_then_linker = "warning: unused variable: `x`\n  --> src/lib.rs:10:9\nlinker failed\n";
+    assert!(
+        extract_failure_v1_offline(warn_then_linker).is_err(),
+        "warning block must not swallow following linker failure"
+    );
+
+    // `unsafe{ ... }` without space + `//` inside string literal + raw string with `/*`
+    for snippet in [
+        "+let p = unsafe{ core::ptr::null::<u8>() };\n",
+        "+let url = \"http://example.com\"; unsafe { raw_call(); }\n",
+        "+let s = r#\"/* not a comment */\"#; unsafe{ foo() }\n",
+    ] {
+        let pr = extract_pr_v1_offline(snippet).expect("pr parse");
+        assert!(
+            pr.uses_unsafe_ffi,
+            "must detect unsafe in snippet: {snippet}"
+        );
+    }
+
+    // P2-1: Already-expired shared deadline dials ZERO sockets!
+    let probe = ZeroSocketProbe::start();
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(probe.url("/api/alpha/decisions"), probe.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new("or-key-123456"));
+    let mut questions = std::collections::BTreeMap::new();
+    questions.insert("q".to_owned(), Question::noul("Ok?"));
+    let expired = Instant::now() - Duration::from_millis(1);
+    let out = client.decide_with_failover_deadline(
+        &DecisionRequest {
+            text: "hi".to_owned(),
+            questions,
+            ..DecisionRequest::default()
+        },
+        DEFAULT_ROUTE_MODEL,
+        DEFAULT_RERANK_MODEL,
+        expired,
+    );
+    assert!(!out.response.ok);
+    assert_eq!(probe.hits(), 0, "expired deadline must dial zero sockets");
 }

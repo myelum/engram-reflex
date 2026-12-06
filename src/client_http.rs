@@ -1,21 +1,56 @@
-//! Low-level HTTP transport, wire request assembly, and error/offline response builders
-//! shared by `Client`.
+//! Low-level HTTP transport (redirects disabled), credential resolution, wire request
+//! assembly, and error/offline response builders shared by `Client`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use crate::config::Provider;
-use crate::secret::SecretString;
+use crate::egress::{DECIDE_CUSTOM_API_KEY_ENV, is_custom_gateway_url};
+use crate::secret::{SecretString, load_api_key, redact_secrets};
 use crate::types::{DecisionResponse, Question};
-use crate::wire::{GeminiPayload, OpenRouterPayload, WireInput};
+use crate::wire::{GeminiPayload, OpenRouterPayload, WireInput, extract_error_message};
 
 const USER_AGENT: &str = "decide-cli/1.0";
+
+/// Outcome of an OpenRouter `/api/v1/chat/completions` HTTP call.
+///
+/// Non-2xx error messages are decoded and scrubbed against the loaded secret while it is in scope.
+pub(crate) enum ChatHttpOutcome {
+    Success(Vec<u8>),
+    HttpError { status: u16, message: String },
+}
 
 pub(crate) struct ProviderCall<'a> {
     pub(crate) url: &'a str,
     pub(crate) auth_header_name: &'static str,
     pub(crate) auth_header_value: String,
     pub(crate) body: Vec<u8>,
+}
+
+pub(crate) fn resolve_api_key_for_url(
+    overrides: &HashMap<Provider, SecretString>,
+    secrets_file: &str,
+    provider: Provider,
+    url: &str,
+) -> Result<SecretString, String> {
+    if let Some(secret) = overrides.get(&provider)
+        && !secret.is_empty()
+    {
+        return Ok(secret.clone());
+    }
+    if provider == Provider::OpenRouter && is_custom_gateway_url(url) {
+        if let Ok(raw) = std::env::var(DECIDE_CUSTOM_API_KEY_ENV) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Ok(SecretString::new(trimmed));
+            }
+        }
+        return Err(format!(
+            "missing custom gateway API key ({DECIDE_CUSTOM_API_KEY_ENV}): \
+             refusing to send OPENROUTER_API_KEY to non-OpenRouter base_url"
+        ));
+    }
+    load_api_key(provider, secrets_file)
 }
 
 pub(crate) fn build_provider_call<'a>(
@@ -59,6 +94,8 @@ pub(crate) fn build_provider_call<'a>(
     }
 }
 
+/// POST JSON with automatic redirects disabled (`max_redirects(0)`) so 301/302/303 responses
+/// can never escape host/scheme validation or leak credentials (`Authorization`/`x-goog-api-key`).
 pub(crate) fn post_json(
     agent: &ureq::Agent,
     url: &str,
@@ -71,6 +108,7 @@ pub(crate) fn post_json(
         .config()
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
+        .max_redirects(0)
         .build()
         .header("Content-Type", "application/json")
         .header("User-Agent", USER_AGENT)
@@ -84,6 +122,53 @@ pub(crate) fn post_json(
         .read_to_vec()
         .map_err(format_transport_error)?;
     Ok((status, bytes))
+}
+
+/// Compute remaining time before `deadline` capped by `timeout_ms`, returning a retryable
+/// timeout error if the deadline is already exhausted.
+pub(crate) fn remaining_before_deadline(
+    deadline: Option<Instant>,
+    timeout_ms: u64,
+) -> Result<Duration, (bool, String)> {
+    match deadline {
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err((true, "request timed out: deadline exhausted".to_owned()));
+            }
+            Ok(rem.min(Duration::from_millis(timeout_ms)))
+        }
+        None => Ok(Duration::from_millis(timeout_ms)),
+    }
+}
+
+/// Execute an OpenRouter `/api/v1/chat/completions` POST, recomputing remaining deadline
+/// immediately before transport and decoding+redacting error messages while `api_key` is in scope.
+pub(crate) fn send_openrouter_chat(
+    agent: &ureq::Agent,
+    url: &str,
+    api_key: &SecretString,
+    body: &[u8],
+    deadline: Instant,
+) -> Result<ChatHttpOutcome, (bool, String)> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err((true, "request timed out: deadline exhausted".to_owned()));
+    }
+    let auth_val = format!("Bearer {}", api_key.expose());
+    let (status, raw_bytes) = post_json(agent, url, ("Authorization", &auth_val), body, remaining)
+        .map_err(|(retryable, err)| (retryable, redact_secrets(&err, &[api_key])))?;
+
+    if (200..300).contains(&status) {
+        return Ok(ChatHttpOutcome::Success(raw_bytes));
+    }
+    // Decode JSON escapes FIRST, then redact the loaded secret while it is still in scope.
+    let decoded = extract_error_message(status, &raw_bytes);
+    let safe_msg = redact_secrets(&decoded, &[api_key]);
+    Ok(ChatHttpOutcome::HttpError {
+        status,
+        message: safe_msg,
+    })
 }
 
 pub(crate) fn is_retryable_status(status: Option<u16>) -> bool {

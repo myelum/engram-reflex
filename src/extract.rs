@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::client::{Client, is_retryable_status};
+use crate::client::{ChatHttpOutcome, Client, is_retryable_status};
 use crate::extract_offline::{extract_failure_v1_offline, extract_pr_v1_offline};
 pub use crate::extract_schema::{
     ExtractSchema, ExtractedData, FailureV1, PrV1, json_schema_for, parse_strict_data,
@@ -29,7 +29,6 @@ use crate::param_profiles::{
     DECIDE_EXTRACT_MODEL_ENV, DEFAULT_EXTRACT_FALLBACK_MODEL, DEFAULT_EXTRACT_MODEL,
     build_zdr_chat_payload, resolve_env_model_with,
 };
-use crate::wire::extract_error_message;
 use crate::workflows::truncate_chars_owned;
 
 /// Default online wall-clock timeout cap across all attempts for `decide extract` (D917).
@@ -131,6 +130,7 @@ pub fn extract(
     let is_offline = client.is_offline() || opts.offline;
 
     let mut owned_window: Option<String> = None;
+    let mut forbid_all_null: Option<String> = None;
     if opts.from_ci_slice {
         if schema != ExtractSchema::FailureV1 {
             return Err("--from-ci-slice is only supported with --schema failure.v1".to_owned());
@@ -152,17 +152,21 @@ pub fn extract(
                     },
                 ));
             }
-            TrustedStage0Outcome::UnresolvedWindow(window) => {
+            TrustedStage0Outcome::UnresolvedWindow {
+                window,
+                forbid_all_null: guard,
+            } => {
                 owned_window = Some(window);
+                forbid_all_null = guard;
             }
         }
     }
     let effective_text = owned_window.as_deref().unwrap_or(raw_input);
 
     // Zero-egress check strictly BEFORE resolving API keys, DNS, or opening sockets.
-    if is_offline {
+    let result = if is_offline {
         let data = run_offline_extractor(schema, effective_text)?;
-        return Ok(finish_result(
+        finish_result(
             data,
             ResultMeta {
                 schema,
@@ -175,10 +179,17 @@ pub fn extract(
                 raw_bytes,
                 error: None,
             },
-        ));
-    }
+        )
+    } else {
+        execute_online_extract(client, schema, effective_text, opts, started, raw_bytes)?
+    };
 
-    execute_online_extract(client, schema, effective_text, opts, started, raw_bytes)
+    if let Some(reason) = forbid_all_null
+        && matches!(&result.data, ExtractedData::Failure(f) if f.is_all_null())
+    {
+        return Err(reason);
+    }
+    Ok(result)
 }
 
 fn execute_online_extract(
@@ -305,18 +316,19 @@ fn call_openrouter_extract(
         message: format!("failed to serialize extract request: {err}"),
     })?;
 
-    let http_resp = client
+    match client
         .post_openrouter_chat(&body, deadline)
-        .map_err(|(retryable, message)| CallFailure::Upstream { retryable, message })?;
-
-    if !(200..300).contains(&http_resp.status) {
-        return Err(CallFailure::Upstream {
-            retryable: is_retryable_status(Some(http_resp.status)),
-            message: extract_error_message(http_resp.status, &http_resp.body),
-        });
+        .map_err(|(retryable, message)| CallFailure::Upstream { retryable, message })?
+    {
+        ChatHttpOutcome::Success(raw_bytes) => {
+            parse_chat_completion_strict(schema, model, &raw_bytes)
+                .map_err(CallFailure::SchemaInvalid)
+        }
+        ChatHttpOutcome::HttpError { status, message } => Err(CallFailure::Upstream {
+            retryable: is_retryable_status(Some(status)),
+            message,
+        }),
     }
-
-    parse_chat_completion_strict(schema, model, &http_resp.body).map_err(CallFailure::SchemaInvalid)
 }
 
 fn parse_chat_completion_strict(

@@ -233,6 +233,11 @@ fn execute_online_route(mut ctx: OnlineRouteCtx<'_>) -> Result<RouteResult, Stri
     let err_msg = resp
         .error
         .unwrap_or_else(|| "online decisions routing failed".to_owned());
+    // Any online failure (wire normalization error, wrong-type noul, missing answers,
+    // HTTP error, or transport timeout) leaves safety evidence unverified: raise conservative floor.
+    if !resp.offline {
+        ctx.risk_flags.insert("safety_unverified".to_owned());
+    }
     let scores = score_playbooks_offline(ctx.brief, &ctx.opts.paths, ctx.playbooks);
     finalize_route(FinalizeInput {
         brief: ctx.brief,

@@ -109,6 +109,7 @@ pub fn rerank_engram(
     min_score: f64,
     opts: &WorkflowOptions,
 ) -> Result<RerankResult, String> {
+    let started = Instant::now();
     if task.trim().is_empty() {
         return Err("task must be a non-empty string".to_owned());
     }
@@ -122,11 +123,12 @@ pub fn rerank_engram(
             top_k
         );
     }
-    if !opts.dry_run && (client.is_offline() || opts.offline) {
-        let error = client
-            .offline_reason()
-            .unwrap_or("offline mode enabled (zero-egress)")
-            .to_owned();
+    if !opts.dry_run
+        && let Some(error) = client.effective_offline_reason().or_else(|| {
+            opts.offline
+                .then(|| "offline mode enabled (zero-egress)".to_owned())
+        })
+    {
         return Ok(build_rerank_fallback(
             boot_json,
             FallbackContext {
@@ -160,7 +162,7 @@ pub fn rerank_engram(
     }
 
     let budget_ms = opts.timeout_ms.unwrap_or(client.config().timeout_ms);
-    let deadline = Instant::now() + Duration::from_millis(budget_ms);
+    let deadline = started + Duration::from_millis(budget_ms);
     let out = client.decide_with_failover_deadline(
         &req,
         &primary_model,

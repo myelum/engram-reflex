@@ -166,6 +166,13 @@ impl RolesCatalog {
                         pool_entry.effort
                     ));
                 }
+                if let Some(when_clause) = &pool_entry.when
+                    && when_clause.trim().is_empty()
+                {
+                    return Err(format!(
+                        "invalid roles.json: role {role_name:?} has empty 'when' condition"
+                    ));
+                }
             }
             for effort in &entry.efforts {
                 if Tier::parse_str(effort).is_none() {

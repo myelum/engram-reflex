@@ -542,6 +542,38 @@ fn extraction_4_case_corpus_offline_hits_16_of_16() {
     );
 }
 
+fn make_ir_v1(
+    stage0_resolved: bool,
+    outcome: &str,
+    failure: Value,
+    truncated: bool,
+    window: &str,
+) -> String {
+    let reasons: Vec<&str> = if truncated { vec!["window"] } else { vec![] };
+    json!({
+        "schema": "ir.v1",
+        "stage0_resolved": stage0_resolved,
+        "outcome": outcome,
+        "failure": failure,
+        "stats": {
+            "input_lines": 10,
+            "input_bytes": window.len(),
+            "kept_lines": 10,
+            "kept_bytes": window.len(),
+            "dropped_lines": 0,
+            "ansi_stripped": false,
+            "truncated": truncated,
+            "truncation_reasons": reasons,
+            "approx_raw_tokens": 20,
+            "approx_emitted_tokens": 20,
+            "input_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        },
+        "anchors": [],
+        "window": window
+    })
+    .to_string()
+}
+
 #[test]
 fn stage0_resolved_ci_slice_short_circuits_with_zero_network_calls() {
     let probe = ZeroSocketProbe::start();
@@ -553,20 +585,18 @@ fn stage0_resolved_ci_slice_short_circuits_with_zero_network_calls() {
     .expect("client")
     .with_endpoints(probe.url("/api/alpha/decisions"), probe.url("/gemini"));
 
-    let ci_slice_json = json!({
-        "schema": "ir.v1",
-        "stage0_resolved": true,
-        "outcome": "failure",
-        "failure": {
+    let ci_slice_json = make_ir_v1(
+        true,
+        "failure",
+        json!({
             "error_code": "E0308",
             "primary_file": "crates/navo-fs/src/durable_replace_unix.rs",
             "line_number": 142,
             "failing_test": "unix_stage_dir_cleanup"
-        },
-        "stats": { "truncated": false },
-        "window": "error[E0308]..."
-    })
-    .to_string();
+        }),
+        false,
+        "error[E0308]...",
+    );
 
     let started = Instant::now();
     let stage0_opts = ExtractOptions {
@@ -595,20 +625,18 @@ fn stage0_resolved_ci_slice_short_circuits_with_zero_network_calls() {
     );
 
     // Malformed stage0_resolved payload must fail closed (line_number == 0).
-    let broken_stage0 = json!({
-        "schema": "ir.v1",
-        "stage0_resolved": true,
-        "outcome": "failure",
-        "failure": {
+    let broken_stage0 = make_ir_v1(
+        true,
+        "failure",
+        json!({
             "error_code": "E0308",
             "primary_file": "a.rs",
             "line_number": 0,
             "failing_test": null
-        },
-        "stats": { "truncated": false },
-        "window": ""
-    })
-    .to_string();
+        }),
+        false,
+        "",
+    );
     assert!(
         extract(
             &client,
@@ -666,15 +694,13 @@ fn extract_online_zdr_payload_and_429_failover_from_luna_to_haiku() {
         );
 
     // Also test unwrapping `stage0_resolved: false` ci-slice window with explicit --from-ci-slice
-    let unresolved_ir = json!({
-        "schema": "ir.v1",
-        "stage0_resolved": false,
-        "outcome": "failure",
-        "failure": { "error_code": null, "primary_file": null, "line_number": null, "failing_test": null },
-        "stats": { "truncated": false },
-        "window": CASE2_WINVM_SHARING_VIOLATION
-    })
-    .to_string();
+    let unresolved_ir = make_ir_v1(
+        false,
+        "failure",
+        json!({ "error_code": null, "primary_file": null, "line_number": null, "failing_test": null }),
+        false,
+        CASE2_WINVM_SHARING_VIOLATION,
+    );
 
     let res = extract(
         &client,
@@ -1249,20 +1275,18 @@ fn cli_supports_playbooks_dir_and_extract_data_only() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn extract data-only");
-    let stage0_green = json!({
-        "schema": "ir.v1",
-        "stage0_resolved": true,
-        "outcome": "clean",
-        "failure": {
+    let stage0_green = make_ir_v1(
+        true,
+        "clean",
+        json!({
             "error_code": null,
             "primary_file": null,
             "line_number": null,
             "failing_test": null
-        },
-        "stats": { "truncated": false },
-        "window": ""
-    })
-    .to_string();
+        }),
+        false,
+        "",
+    );
     child
         .stdin
         .take()

@@ -3,16 +3,15 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-pub(crate) use crate::client_http::is_retryable_status;
+pub(crate) use crate::client_http::{ChatHttpOutcome, is_retryable_status};
 use crate::client_http::{
     build_provider_call, elapsed_millis, error_response, offline_response, post_json,
+    remaining_before_deadline, resolve_api_key_for_url, send_openrouter_chat,
 };
-use crate::config::{Config, Provider};
-use crate::egress::{
-    DECIDE_CUSTOM_API_KEY_ENV, is_custom_gateway_url, validate_base_url_with_policy,
-};
+use crate::config::{Config, Provider, offline_env_reason_with_env};
+use crate::egress::{check_no_egress_sentinel, validate_base_url_with_policy};
 use crate::param_profiles::derive_chat_completions_url;
-use crate::secret::{SecretString, load_api_key, redact_secrets};
+use crate::secret::{SecretString, redact_secrets};
 use crate::types::{DecisionRequest, DecisionResponse, normalize_questions};
 use crate::wire::{build_input_content, extract_error_message, parse_success};
 
@@ -27,12 +26,6 @@ pub const GEMINI_URL: &str = "https://generativelanguage.googleapis.com/v1beta/d
 pub struct FailoverDecision {
     pub response: DecisionResponse,
     pub failover_used: bool,
-}
-
-/// Sanitized HTTP response from OpenRouter `/api/v1/chat/completions`.
-pub(crate) struct ChatHttpResponse {
-    pub(crate) status: u16,
-    pub(crate) body: Vec<u8>,
 }
 
 struct AttemptOutcome {
@@ -61,7 +54,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Create a validated client from configuration.
+    /// Create a validated client from configuration (automatic redirects disabled).
     pub fn new(config: Config) -> Result<Self, String> {
         config.validate()?;
         let openrouter_url = config
@@ -75,6 +68,7 @@ impl Client {
         let offline_reason = offline.then(|| "offline mode enabled (zero-egress)".to_owned());
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .max_redirects(0)
             .build()
             .into();
         Ok(Self {
@@ -112,7 +106,10 @@ impl Client {
         self
     }
 
-    /// Enable or disable zero-egress offline mode on this client.
+    /// Enable or disable explicit offline mode on this client.
+    ///
+    /// Note: `with_offline(false)` never overrides an active `DECIDE_OFFLINE` /
+    /// `ENGRAM_RERANK_OFFLINE` environment flag or `.engram/no-egress` sentinel (P1-1).
     pub fn with_offline(mut self, offline: bool) -> Self {
         self.offline = offline;
         if offline && self.offline_reason.is_none() {
@@ -130,12 +127,45 @@ impl Client {
         self
     }
 
-    /// Return `true` when zero-egress offline mode is enabled on this client.
-    pub fn is_offline(&self) -> bool {
-        self.offline
+    /// Compute the effective zero-egress offline reason at dispatch time, enforcing
+    /// explicit client offline state, `DECIDE_OFFLINE`/`ENGRAM_RERANK_OFFLINE` env vars,
+    /// and the CWD `.engram/no-egress` sentinel (cannot be cleared by `with_offline(false)`).
+    pub fn effective_offline_reason(&self) -> Option<String> {
+        let cwd = std::env::current_dir();
+        self.effective_offline_reason_with(|name| std::env::var(name).ok(), cwd.as_deref().ok())
     }
 
-    /// Return the human-readable reason offline mode was enabled, if active.
+    /// Injectable variant of `effective_offline_reason` for deterministic library-boundary testing.
+    pub fn effective_offline_reason_with<F>(
+        &self,
+        env_lookup: F,
+        cwd: Option<&std::path::Path>,
+    ) -> Option<String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if self.offline {
+            return Some(
+                self.offline_reason
+                    .clone()
+                    .unwrap_or_else(|| "offline mode enabled (zero-egress)".to_owned()),
+            );
+        }
+        if let Some(reason) = offline_env_reason_with_env(env_lookup) {
+            return Some(reason);
+        }
+        match cwd {
+            Some(dir) => check_no_egress_sentinel(dir).offline_reason(),
+            None => Some("offline mode (fail-closed): failed to read current_dir".to_owned()),
+        }
+    }
+
+    /// Return `true` when zero-egress offline mode is active (client flag, env var, or sentinel).
+    pub fn is_offline(&self) -> bool {
+        self.effective_offline_reason().is_some()
+    }
+
+    /// Return the explicit offline reason configured on this client, if any.
     pub fn offline_reason(&self) -> Option<&str> {
         self.offline_reason.as_deref()
     }
@@ -256,64 +286,51 @@ impl Client {
 
     /// Send a raw JSON body to OpenRouter `/api/v1/chat/completions` bounded by `deadline`.
     ///
-    /// Enforces zero-egress offline mode *before* reading API keys, DNS, or opening sockets,
-    /// validates the derived URL against the host/scheme policy, and scrubs the API key from
-    /// both transport errors and non-2xx HTTP response bodies while the credential is in scope.
+    /// Enforces zero-egress policy *before* reading API keys or sockets, recomputes remaining
+    /// deadline right before transport (P2-1), disables redirects (P1-2), and decodes+scrubs
+    /// HTTP error messages while the secret is in scope so JSON-escaped key echoes cannot leak (P1-3).
     pub(crate) fn post_openrouter_chat(
         &self,
         body: &[u8],
         deadline: Instant,
-    ) -> Result<ChatHttpResponse, (bool, String)> {
-        if self.offline {
-            let reason = self
-                .offline_reason
-                .clone()
-                .unwrap_or_else(|| "offline mode enabled (zero-egress)".to_owned());
+    ) -> Result<ChatHttpOutcome, (bool, String)> {
+        if let Some(reason) = self.effective_offline_reason() {
             return Err((false, reason));
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
             return Err((true, "request timed out: deadline exhausted".to_owned()));
         }
         let url = self.chat_completions_url();
         validate_base_url_with_policy(&url, self.allow_custom_endpoints)
             .map_err(|err| (false, err))?;
-        let api_key = self
-            .resolve_api_key_for_url(Provider::OpenRouter, &url)
-            .map_err(|err| (false, err))?;
-        let auth_val = format!("Bearer {}", api_key.expose());
-        let (status, raw_bytes) = post_json(
-            &self.agent,
+        let api_key = resolve_api_key_for_url(
+            &self.api_key_overrides,
+            &self.config.secrets_file,
+            Provider::OpenRouter,
             &url,
-            ("Authorization", &auth_val),
-            body,
-            remaining,
         )
-        .map_err(|(retryable, err)| (retryable, redact_secrets(&err, &[&api_key])))?;
-        let sanitized = if (200..300).contains(&status) {
-            raw_bytes
-        } else {
-            redact_secrets(&String::from_utf8_lossy(&raw_bytes), &[&api_key]).into_bytes()
-        };
-        Ok(ChatHttpResponse {
-            status,
-            body: sanitized,
-        })
+        .map_err(|err| (false, err))?;
+        send_openrouter_chat(&self.agent, &url, &api_key, body, deadline)
     }
 
     fn decide_attempt(&self, req: &DecisionRequest, deadline: Option<Instant>) -> AttemptOutcome {
         let started = Instant::now();
         let (provider, model) = self.resolve_route(req);
-        if self.offline {
-            let reason = self
-                .offline_reason
-                .clone()
-                .unwrap_or_else(|| "offline mode enabled (zero-egress)".to_owned());
+        if let Some(reason) = self.effective_offline_reason() {
             return AttemptOutcome {
                 response: offline_response(provider, model, elapsed_millis(started), reason),
                 http_status: None,
                 transport_retryable: false,
             };
+        }
+        for media_path in &req.media_paths {
+            if let Some(reason) = check_no_egress_sentinel(media_path).offline_reason() {
+                return AttemptOutcome {
+                    response: offline_response(provider, model, elapsed_millis(started), reason),
+                    http_status: None,
+                    transport_retryable: false,
+                };
+            }
         }
         let mut loaded_secrets: Vec<SecretString> = Vec::new();
         match self.execute(
@@ -370,29 +387,19 @@ impl Client {
             validate_base_url_with_policy(target_url, self.allow_custom_endpoints)
                 .map_err(ExecuteErr::Other)?;
         }
-        let api_key = self
-            .resolve_api_key_for_url(provider, target_url)
-            .map_err(ExecuteErr::Other)?;
+        let api_key = resolve_api_key_for_url(
+            &self.api_key_overrides,
+            &self.config.secrets_file,
+            provider,
+            target_url,
+        )
+        .map_err(ExecuteErr::Other)?;
         loaded_secrets.push(api_key.clone());
 
         let timeout_ms = req.timeout_ms.unwrap_or(self.config.timeout_ms);
         if timeout_ms == 0 {
             return Err(ExecuteErr::Other("timeout_ms must be positive".to_owned()));
         }
-        let timeout = match deadline {
-            Some(dl) => {
-                let rem = dl.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Err(ExecuteErr::Transport {
-                        retryable: true,
-                        message: "request timed out: deadline exhausted".to_owned(),
-                    });
-                }
-                rem.min(Duration::from_millis(timeout_ms))
-            }
-            None => Duration::from_millis(timeout_ms),
-        };
-
         let call = build_provider_call(
             provider,
             &self.openrouter_url,
@@ -403,6 +410,11 @@ impl Client {
             &questions,
         )
         .map_err(ExecuteErr::Other)?;
+
+        // Recompute remaining budget immediately before transport (after local prep & key load).
+        let timeout = remaining_before_deadline(deadline, timeout_ms)
+            .map_err(|(retryable, message)| ExecuteErr::Transport { retryable, message })?;
+
         let (status, raw_bytes) = post_json(
             &self.agent,
             call.url,
@@ -420,30 +432,5 @@ impl Client {
             });
         }
         parse_success(provider, model, elapsed_ms, &raw_bytes).map_err(ExecuteErr::Other)
-    }
-
-    fn resolve_api_key_for_url(
-        &self,
-        provider: Provider,
-        url: &str,
-    ) -> Result<SecretString, String> {
-        if let Some(secret) = self.api_key_overrides.get(&provider)
-            && !secret.is_empty()
-        {
-            return Ok(secret.clone());
-        }
-        if provider == Provider::OpenRouter && is_custom_gateway_url(url) {
-            if let Ok(raw) = std::env::var(DECIDE_CUSTOM_API_KEY_ENV) {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() {
-                    return Ok(SecretString::new(trimmed));
-                }
-            }
-            return Err(format!(
-                "missing custom gateway API key ({DECIDE_CUSTOM_API_KEY_ENV}): \
-                 refusing to send OPENROUTER_API_KEY to non-OpenRouter base_url"
-            ));
-        }
-        load_api_key(provider, &self.config.secrets_file)
     }
 }

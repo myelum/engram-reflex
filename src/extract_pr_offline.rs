@@ -35,26 +35,63 @@ fn extract_touched_crates(text: &str) -> Vec<String> {
     crates.into_iter().collect()
 }
 
-/// Strip inline `/* ... */` and `// ...` comments from a single line so comments like
-/// `unsafe { /* no unsafe */ }` can never mask real unsafe/FFI code tokens.
+/// String-literal-aware comment stripper for a single source/diff line.
+///
+/// Respects `"..."` (with `\"` / `\\` escapes), raw strings `r#"..."#` / `r"..."`,
+/// and character literals (`'/'`, `'\''`) so `"http://..."` or `"/*"` inside string
+/// literals never truncates subsequent code like `unsafe { ... }`.
 fn strip_line_comments(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    let bytes = line.as_bytes();
+    let b = line.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            break;
+
+    while i < b.len() {
+        // Raw string literal: r"..." or r#"..."# (preceded by non-identifier byte)
+        if b[i] == b'r'
+            && (i == 0 || !is_ident_byte(b[i - 1]))
+            && let Some(end) = scan_raw_string_end(b, i)
+        {
+            out.push_str(&line[i..end]);
+            i = end;
+            continue;
         }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+        // Regular double-quoted string literal
+        if b[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
                 i += 1;
             }
-            if i + 1 < bytes.len() {
-                i += 2;
-            } else {
-                break;
+            out.push_str(&line[start..i]);
+            continue;
+        }
+        // Short char literal ('/' or '\'') without mistaking lifetimes like 'a / 'static
+        if b[i] == b'\''
+            && let Some(end) = scan_char_literal_end(b, i)
+        {
+            out.push_str(&line[i..end]);
+            i = end;
+            continue;
+        }
+        // Line comment outside string literals
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            break;
+        }
+        // Block comment outside string literals
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
             }
+            i = if i + 1 < b.len() { i + 2 } else { b.len() };
             out.push(' ');
             continue;
         }
@@ -68,12 +105,81 @@ fn strip_line_comments(line: &str) -> String {
     out
 }
 
+fn scan_raw_string_end(b: &[u8], start: usize) -> Option<usize> {
+    let mut j = start + 1;
+    let mut hashes = 0usize;
+    while j < b.len() && b[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j >= b.len() || b[j] != b'"' {
+        return None;
+    }
+    j += 1;
+    while j < b.len() {
+        if b[j] == b'"' {
+            let mut matched = 0;
+            while matched < hashes && j + 1 + matched < b.len() && b[j + 1 + matched] == b'#' {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(j + 1 + hashes);
+            }
+        }
+        j += 1;
+    }
+    Some(b.len())
+}
+
+fn scan_char_literal_end(b: &[u8], start: usize) -> Option<usize> {
+    if start + 2 < b.len() && b[start + 1] != b'\\' && b[start + 2] == b'\'' {
+        return Some(start + 3);
+    }
+    if start + 3 < b.len() && b[start + 1] == b'\\' && b[start + 3] == b'\'' {
+        return Some(start + 4);
+    }
+    None
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Token-aware check for Rust `unsafe` keyword followed by optional whitespace and
+/// `{` or `fn`/`impl`/`trait`/`extern` (catches `unsafe{`, `unsafe {`, `unsafe  fn`, etc.).
+fn has_unsafe_keyword_token(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut idx = 0;
+    while let Some(rel) = code[idx..].find("unsafe") {
+        let pos = idx + rel;
+        let before_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let after_pos = pos + "unsafe".len();
+        let after_ok = after_pos >= bytes.len() || !is_ident_byte(bytes[after_pos]);
+        if before_ok && after_ok {
+            let rest = code[after_pos..].trim_start();
+            if rest.starts_with('{')
+                || starts_with_keyword(rest, "fn")
+                || starts_with_keyword(rest, "impl")
+                || starts_with_keyword(rest, "trait")
+                || starts_with_keyword(rest, "extern")
+            {
+                return true;
+            }
+        }
+        idx = after_pos;
+    }
+    false
+}
+
+fn starts_with_keyword(rest: &str, kw: &str) -> bool {
+    let Some(tail) = rest.strip_prefix(kw) else {
+        return false;
+    };
+    tail.as_bytes().first().is_none_or(|b| !is_ident_byte(*b))
+}
+
 fn detect_unsafe_ffi(text: &str) -> bool {
-    const CODE_MARKERS: [&str; 15] = [
-        "unsafe {",
-        "unsafe fn",
-        "unsafe impl",
-        "unsafe extern",
+    const FFI_MARKERS: [&str; 11] = [
         "extern \"c\"",
         "extern \"system\"",
         "windows_sys",
@@ -95,7 +201,8 @@ fn detect_unsafe_ffi(text: &str) -> bool {
         if code_only.contains("forbid(unsafe_code)") {
             continue;
         }
-        if CODE_MARKERS.iter().any(|m| code_only.contains(m)) {
+        if has_unsafe_keyword_token(&code_only) || FFI_MARKERS.iter().any(|m| code_only.contains(m))
+        {
             return true;
         }
         let full_lower = trimmed.to_ascii_lowercase();

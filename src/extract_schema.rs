@@ -182,17 +182,41 @@ pub enum ExtractedData {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct CiSliceStatsWire {
+    input_lines: usize,
+    input_bytes: usize,
+    kept_lines: usize,
+    kept_bytes: usize,
+    dropped_lines: usize,
+    ansi_stripped: bool,
     truncated: bool,
+    truncation_reasons: Vec<String>,
+    approx_raw_tokens: usize,
+    approx_emitted_tokens: usize,
+    input_sha256: String,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct CiSliceAnchorWire {
+    kind: String,
+    line: usize,
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct CiSliceEnvelopeWire {
     schema: String,
     stage0_resolved: bool,
     outcome: String,
     failure: FailureV1,
     stats: CiSliceStatsWire,
+    anchors: Vec<CiSliceAnchorWire>,
     window: String,
 }
 
@@ -201,13 +225,17 @@ struct CiSliceEnvelopeWire {
 pub(crate) enum TrustedStage0Outcome {
     /// Envelope is complete, untruncated, consistent, and resolved at Stage-0.
     Resolved(FailureV1),
-    /// Envelope is valid `ir.v1` but unresolved or truncated; extract from `window`.
-    UnresolvedWindow(String),
+    /// Envelope is valid `ir.v1` but unresolved or truncated; extract from `window`,
+    /// preserving whether Stage-0 already established a non-clean/failure outcome so
+    /// downstream extraction cannot contradict it with an all-null "clean" result.
+    UnresolvedWindow {
+        window: String,
+        forbid_all_null: Option<String>,
+    },
 }
 
-/// Strictly parse and validate a trusted `engram-lens ci-slice` (`ir.v1`) envelope.
-///
-/// Only called when the caller explicitly opts into Stage-0 mode (`--from-ci-slice`).
+/// Strictly parse and validate a trusted `engram-lens ci-slice` (`ir.v1`) envelope
+/// matching the exact producer contract (`engram-lens/src/ci_slice/envelope.rs`).
 pub(crate) fn parse_trusted_ci_slice_envelope(raw: &str) -> Result<TrustedStage0Outcome, String> {
     let env: CiSliceEnvelopeWire = serde_json::from_str(raw.trim())
         .map_err(|err| format!("invalid ci-slice ir.v1 envelope: {err}"))?;
@@ -216,6 +244,23 @@ pub(crate) fn parse_trusted_ci_slice_envelope(raw: &str) -> Result<TrustedStage0
             "invalid ci-slice envelope schema {:?}; expected \"ir.v1\"",
             env.schema
         ));
+    }
+    if env.stats.input_sha256.len() != 64
+        || !env
+            .stats
+            .input_sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(
+            "invalid ci-slice envelope: stats.input_sha256 must be 64 hex chars".to_owned(),
+        );
+    }
+    if env.stats.truncated && env.stats.truncation_reasons.is_empty() {
+        return Err(
+            "invalid ci-slice envelope: stats.truncated=true requires non-empty truncation_reasons"
+                .to_owned(),
+        );
     }
     env.failure.validate()?;
 
@@ -226,39 +271,52 @@ pub(crate) fn parse_trusted_ci_slice_envelope(raw: &str) -> Result<TrustedStage0
         ));
     }
 
-    if env.stage0_resolved && !env.stats.truncated {
-        match outcome {
-            "clean" | "empty" => {
-                if !env.failure.is_all_null() {
-                    return Err(format!(
-                        "inconsistent ci-slice envelope: outcome={outcome:?} with non-null failure fields"
-                    ));
-                }
-                return Ok(TrustedStage0Outcome::Resolved(env.failure));
-            }
-            "failure" => {
-                if env.failure.is_all_null() {
-                    return Err(
-                        "inconsistent ci-slice envelope: outcome=\"failure\" with all-null failure fields"
-                            .to_owned(),
-                    );
-                }
-                return Ok(TrustedStage0Outcome::Resolved(env.failure));
-            }
-            _ => {
-                return Err(format!(
-                    "inconsistent ci-slice envelope: stage0_resolved=true with outcome={outcome:?}"
-                ));
-            }
-        }
+    // Apply consistency checks across ALL envelopes (resolved, unresolved, and truncated).
+    if matches!(outcome, "clean" | "empty") && !env.failure.is_all_null() {
+        return Err(format!(
+            "inconsistent ci-slice envelope: outcome={outcome:?} with non-null failure fields"
+        ));
     }
+    if env.stage0_resolved && outcome == "unknown" {
+        return Err(
+            "inconsistent ci-slice envelope: stage0_resolved=true with outcome=\"unknown\""
+                .to_owned(),
+        );
+    }
+    if env.stage0_resolved && outcome == "failure" && env.failure.is_all_null() {
+        return Err(
+            "inconsistent ci-slice envelope: stage0_resolved=true with outcome=\"failure\" and all-null failure"
+                .to_owned(),
+        );
+    }
+
+    if env.stage0_resolved && !env.stats.truncated {
+        return Ok(TrustedStage0Outcome::Resolved(env.failure));
+    }
+
+    let forbid_all_null = if outcome == "failure" {
+        Some(
+            "contradictory all-null extraction result: Stage-0 ci-slice already established outcome=\"failure\" (fail-closed)"
+                .to_owned(),
+        )
+    } else if env.stats.truncated {
+        Some(format!(
+            "cannot certify clean all-null result from truncated ci-slice envelope (outcome={outcome:?}, reasons={:?})",
+            env.stats.truncation_reasons
+        ))
+    } else {
+        None
+    };
 
     if env.window.trim().is_empty() {
         return Err(
             "ci-slice envelope is unresolved/truncated and contains an empty window".to_owned(),
         );
     }
-    Ok(TrustedStage0Outcome::UnresolvedWindow(env.window))
+    Ok(TrustedStage0Outcome::UnresolvedWindow {
+        window: env.window,
+        forbid_all_null,
+    })
 }
 
 /// Strictly deserialize and validate JSON text against `failure.v1` or `pr.v1`.

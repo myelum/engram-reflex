@@ -334,7 +334,8 @@ fn matches_when_clause(
 ) -> bool {
     let clause = when_clause.trim().to_ascii_lowercase();
     if clause.is_empty() {
-        return false;
+        // Fail conservative on empty condition rather than silently dropping a floor.
+        return true;
     }
     if let Some(ctx) = explicit_context
         && ctx.trim().eq_ignore_ascii_case(&clause)
@@ -353,7 +354,9 @@ fn matches_when_clause(
                 || brief_lower.contains("plan check")
                 || brief_lower.contains("plan review")
         }
-        _ => false,
+        // Unknown/unsupported `when` predicates fail conservative (apply the entry's floor)
+        // so typos or new conditions can never silently downgrade a higher tier (P1-5).
+        _ => true,
     }
 }
 
