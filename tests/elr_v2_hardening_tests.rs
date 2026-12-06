@@ -3936,3 +3936,250 @@ fn r8_p2_1_cargo_toml_complete_file_context_resolves_multiline_ambiguity() {
         "mid-file hunk with closing `\"\"\"` visible MUST suppress enclosed prose"
     );
 }
+
+// ---------- Terra R9 P1-1 & P1-2 Regression Tests ----------
+
+#[test]
+fn r9_p1_1_speculative_string_close_followed_by_separator_keeps_unsafe_finding() {
+    let must_detect = [
+        // Exact Terra R9 P1-1 repro: `let s = "` can close a pre-hunk string, `;` ends it,
+        // `unsafe {}` is real code, and `";` opens a later string.
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " let s = \"\n",
+            "+; unsafe {}\n",
+            " \";\n",
+        ),
+        // Raw-string equivalent with `;` separator before `unsafe {}`
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " let r = r#\"\n",
+            "+; unsafe {}\n",
+            " \"#;\n",
+        ),
+        // Comment before `;` separator must still recognize `;` as first real post-string token
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,4 @@\n",
+            " let s = \"\n",
+            "+// comment\n",
+            "+; unsafe {}\n",
+            " \";\n",
+        ),
+        // Other valid post-string delimiters/operators: `)`, `,`, `}`, `=>`
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " log(\"\n",
+            "+); unsafe {}\n",
+            " \");\n",
+        ),
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " log(\"\n",
+            "+, unsafe {}\n",
+            " \");\n",
+        ),
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " let s = \"\n",
+            "+} unsafe {}\n",
+            " \";\n",
+        ),
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " let s = \"\n",
+            "+=> unsafe {}\n",
+            " \";\n",
+        ),
+    ];
+    for diff in must_detect {
+        assert!(
+            extract_pr_v1_offline(diff)
+                .expect("parse separator unsafe diff")
+                .uses_unsafe_ffi,
+            "pre-hunk string close followed by delimiter + unsafe MUST be detected:\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r9_p1_1_enclosed_string_prose_without_separator_stays_safe() {
+    let must_stay_safe = [
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " let s = \"\n",
+            "+unsafe {}\n",
+            " \";\n",
+        ),
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " let r = r#\"\n",
+            "+unsafe {}\n",
+            " \"#;\n",
+        ),
+    ];
+    for diff in must_stay_safe {
+        assert!(
+            !extract_pr_v1_offline(diff)
+                .expect("parse enclosed prose diff")
+                .uses_unsafe_ffi,
+            "enclosed prose without post-string separator MUST stay false:\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r9_p1_2_added_foreign_items_inside_unchanged_extern_blocks_detected() {
+    let must_detect = [
+        // Exact Terra R9 P1-2 repro: added static inside unchanged escaped `extern "\x43" {`
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            " extern \"\\x43\" {\n",
+            "+    static ERRNO: i32;\n",
+            " }\n",
+        ),
+        // Added fn inside unchanged escaped `extern "\x43" {`
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            " extern \"\\x43\" {\n",
+            "+    fn f();\n",
+            " }\n",
+        ),
+        // Added fn inside unchanged raw `extern r#"C"# {`
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            " extern r#\"C\"# {\n",
+            "+    fn f();\n",
+            " }\n",
+        ),
+        // Interleaved block comments around ABI literal
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            " extern /* abi */ \"\\x43\" /* foreign */ {\n",
+            "+    static ERRNO: i32;\n",
+            " }\n",
+        ),
+        // Bare `extern {` block with added item
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " extern {\n",
+            "+    pub fn bare_ffi();\n",
+            " }\n",
+        ),
+        // Rust 2024 `unsafe extern "C" {` block with added foreign type
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " unsafe extern \"C\" {\n",
+            "+    type Opaque;\n",
+            " }\n",
+        ),
+        // Opening `extern` block carried by git unified diff hunk header (`@@ ... @@ extern "C" {`)
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -40,2 +40,3 @@ extern \"C\" {\n",
+            "     fn existing();\n",
+            "+    static ERRNO: i32;\n",
+            " }\n",
+        ),
+    ];
+    for diff in must_detect {
+        assert!(
+            extract_pr_v1_offline(diff)
+                .expect("parse foreign block diff")
+                .uses_unsafe_ffi,
+            "added foreign item inside unchanged extern block MUST be detected:\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r9_p1_2_unchanged_extern_block_and_post_block_edits_stay_safe() {
+    let must_stay_safe = [
+        // Wholly unchanged extern block (no added lines)
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,3 +1,3 @@\n",
+            " extern \"C\" {\n",
+            "     static ERRNO: i32;\n",
+            " }\n",
+        ),
+        // Safe code added AFTER unchanged extern block closes
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,3 +1,4 @@\n",
+            " extern \"C\" {\n",
+            "     static ERRNO: i32;\n",
+            " }\n",
+            "+let safe = 1;\n",
+        ),
+        // Comment-only addition inside unchanged extern block
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -1,3 +1,4 @@\n",
+            " extern \"C\" {\n",
+            "+    // documentation note\n",
+            "     static ERRNO: i32;\n",
+            " }\n",
+        ),
+    ];
+    for diff in must_stay_safe {
+        assert!(
+            !extract_pr_v1_offline(diff)
+                .expect("parse safe extern block diff")
+                .uses_unsafe_ffi,
+            "unchanged extern block or post-block safe edit MUST stay false:\n{diff}"
+        );
+    }
+}

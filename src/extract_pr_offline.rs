@@ -87,6 +87,21 @@ fn parse_hunk_new_start(header: &str) -> Option<usize> {
         .flatten()
 }
 
+/// Extract an enclosing `extern ... {` block header from a git unified diff hunk line
+/// (e.g. `@@ -40,3 +40,4 @@ extern "C" {`) so added items inside a foreign block whose
+/// opener fell above the hunk are still scanned as foreign declarations.
+fn parse_hunk_header_extern_context(header: &str) -> Option<&str> {
+    let rest = header.strip_prefix("@@ ")?;
+    let close = rest.find("@@")?;
+    let ctx = rest[close + 2..].trim();
+    if ctx.is_empty() || !ctx.contains("extern") {
+        return None;
+    }
+    let mut lexer = RustDiffLexer::new();
+    lexer.lex_line_with_flag(ctx, false);
+    lexer.in_extern_block().then_some(ctx)
+}
+
 fn detect_unsafe_ffi(text: &str) -> bool {
     let mut raw_lexer = RustDiffLexer::new();
     let mut raw_cargo = CargoTomlScanner::new();
@@ -117,6 +132,11 @@ fn detect_unsafe_ffi(text: &str) -> bool {
             }
             in_unified_hunk = true;
             hunk_starts_at_line_one = parse_hunk_new_start(raw_line) == Some(1);
+            if matches!(file_kind, DiffFileKind::Rust | DiffFileKind::Unknown)
+                && let Some(header_ctx) = parse_hunk_header_extern_context(raw_line)
+            {
+                hunk_post_lines.push((false, header_ctx));
+            }
             continue;
         }
 

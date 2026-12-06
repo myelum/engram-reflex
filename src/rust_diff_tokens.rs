@@ -182,6 +182,22 @@ pub(crate) fn is_value_introducer_ident(ident: &str) -> bool {
     )
 }
 
+/// Return `true` when `byte` can legally begin a Rust statement separator, closing delimiter,
+/// method access, or operator immediately after a closing string literal (`"..." ;`, `")`,
+/// `",`, `"}`, `".`, `"=>`, etc.).
+pub(crate) fn is_post_string_delimiter_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        b';' | b',' | b')' | b']' | b'}' | b'.' | b'=' | b'!' | b'<' | b'>' | b'|' | b'&' | b'+'
+    )
+}
+
+/// Return `true` when `ident` can legally appear immediately after a closing string literal
+/// in valid Rust (`"..." as *const str`, `match s { "..." if cond => ... }`).
+pub(crate) fn is_post_string_keyword(ident: &str) -> bool {
+    matches!(ident, "as" | "if")
+}
+
 pub(crate) fn match_raw_string_open(b: &[u8], i: usize) -> Option<(usize, usize)> {
     let prefix_len = if b[i] == b'r' {
         1
@@ -238,6 +254,38 @@ pub(crate) fn match_char_or_byte_literal(b: &[u8], i: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Advance `i` across nested Rust `/* ... */` block comments, updating `depth`.
+pub(crate) fn advance_block_comment(b: &[u8], i: &mut usize, depth: &mut usize) {
+    while *i < b.len() && *depth > 0 {
+        if *i + 1 < b.len() && b[*i] == b'/' && b[*i + 1] == b'*' {
+            *depth += 1;
+            *i += 2;
+        } else if *i + 1 < b.len() && b[*i] == b'*' && b[*i + 1] == b'/' {
+            *depth -= 1;
+            *i += 2;
+        } else {
+            *i += 1;
+        }
+    }
+}
+
+/// Match a closing raw-string delimiter `"` followed by `hashes` `#` bytes at `b[i]`,
+/// returning the byte index immediately after the closing delimiter.
+pub(crate) fn match_raw_string_close(b: &[u8], i: usize, hashes: usize) -> Option<usize> {
+    if b[i] != b'"' || i + hashes >= b.len() {
+        return None;
+    }
+    b[i + 1..=i + hashes]
+        .iter()
+        .all(|&c| c == b'#')
+        .then_some(i + 1 + hashes)
+}
+
+/// Return `true` when `b[i]` is a Rust string line-continuation backslash at end-of-line.
+pub(crate) fn is_line_continuation_backslash(b: &[u8], i: usize) -> bool {
+    i + 1 == b.len() || (i + 2 == b.len() && b[i + 1] == b'\r')
 }
 
 pub(crate) fn is_ident_start(byte: u8) -> bool {

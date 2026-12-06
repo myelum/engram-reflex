@@ -6,6 +6,7 @@
 //! `review_risk`, `check_ui`) so host binaries like `engram` or `agent-hooks` can
 //! embed calibrated System-1 routing directly without subprocess overhead.
 
+mod cargo_ffi_rules;
 mod cargo_ffi_scan;
 pub mod client;
 mod client_http;
@@ -20,6 +21,7 @@ pub mod media;
 pub mod param_profiles;
 pub mod rerank;
 pub mod route;
+mod route_builtins;
 pub mod route_catalog;
 pub mod route_offline;
 pub mod route_types;
