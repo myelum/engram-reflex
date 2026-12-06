@@ -4910,3 +4910,34 @@ fn r15_p1_uax31_other_id_start_identifiers_in_extern_blocks() {
         );
     }
 }
+
+// ---------- Terra R16 P1 Regression Tests (All Unicode Cf Format Controls Excluded) ----------
+
+#[test]
+fn r16_p1_unicode_cf_format_controls_never_fuse_with_unsafe_or_extern() {
+    let cf_controls = [
+        '\u{061C}', // ARABIC LETTER MARK
+        '\u{2060}', // WORD JOINER
+        '\u{00AD}', // SOFT HYPHEN
+        '\u{180E}', // MONGOLIAN VOWEL SEPARATOR
+        '\u{206A}', // INHIBIT SYMMETRIC SWAPPING
+    ];
+    for cf in cf_controls {
+        let unsafe_diff = format!("@@ -10,1 +10,2 @@\n+{cf}unsafe {{ danger(); }}\n");
+        assert!(
+            extract_pr_v1_offline(&unsafe_diff)
+                .expect("parse cf unsafe diff")
+                .uses_unsafe_ffi,
+            "Unicode Cf U+{:04X} MUST NOT fuse with `unsafe`",
+            cf as u32
+        );
+        let extern_diff = format!("@@ -10,1 +10,2 @@\n+{cf}extern \"C\" {{ fn f(); }}\n");
+        assert!(
+            extract_pr_v1_offline(&extern_diff)
+                .expect("parse cf extern diff")
+                .uses_unsafe_ffi,
+            "Unicode Cf U+{:04X} MUST NOT fuse with `extern`",
+            cf as u32
+        );
+    }
+}

@@ -326,33 +326,41 @@ pub(crate) fn is_rust_whitespace(ch: char) -> bool {
     ) || ch.is_whitespace()
 }
 
-fn is_unicode_format_or_bidi(ch: char) -> bool {
+const fn is_other_id_start(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
+        '\u{1885}' | '\u{1886}' | '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}'
     )
 }
 
-fn is_non_ascii_ident_char(ch: char) -> bool {
-    !ch.is_ascii() && !is_rust_whitespace(ch) && !ch.is_control() && !is_unicode_format_or_bidi(ch)
+const fn is_other_id_continue(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00B7}'
+            | '\u{0387}'
+            | '\u{1369}'..='\u{1371}'
+            | '\u{19DA}'
+            | '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
 }
 
-/// Return `true` when `ch` can start a Rust identifier (superset of 100% of UAX #31
-/// `XID_Start`, including `Other_ID_Start` such as `℘`/`℮`/`゛`/`゜`, while strictly
-/// excluding all ASCII punctuation/digits, Rust `Pattern_White_Space`, controls, and
-/// bidi/format characters; every Rust delimiter/operator is pure ASCII).
+/// Return `true` when `ch` can start a Rust identifier (`_` + Unicode `Alphabetic` +
+/// all 6 UAX #31 `Other_ID_Start` scalars), covering 100% of `XID_Start` while strictly
+/// excluding all Unicode `Cf` format/bidi controls (`U+061C`, `U+2060`, `U+00AD`,
+/// `U+180E`, `U+206A`, `U+200E`, `U+200F`, `U+FEFF`, etc.).
 pub(crate) fn is_ident_start_char(ch: char) -> bool {
-    ch.is_ascii_alphabetic() || ch == '_' || is_non_ascii_ident_char(ch)
+    ch == '_' || ch.is_alphabetic() || is_other_id_start(ch)
 }
 
-/// Return `true` when `ch` can continue a Rust identifier (superset of 100% of UAX #31
-/// `XID_Continue`, strictly excluding ASCII punctuation, Rust `Pattern_White_Space`,
-/// controls, and bidi/format characters).
+/// Return `true` when `ch` can continue a Rust identifier (`_` + Unicode `Alphanumeric` +
+/// `Other_ID_Start` + `Other_ID_Continue`/combining marks), strictly excluding all Unicode
+/// `Cf` format/bidi controls and Rust `Pattern_White_Space`.
 pub(crate) fn is_ident_continue_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_' || is_non_ascii_ident_char(ch)
+    ch == '_' || ch.is_alphanumeric() || is_other_id_start(ch) || is_other_id_continue(ch)
 }
 
 fn prev_char_is_ident_continue(line: &str, i: usize) -> bool {
