@@ -183,19 +183,48 @@ pub(crate) fn is_value_introducer_ident(ident: &str) -> bool {
 }
 
 /// Return `true` when `byte` can legally begin a Rust statement separator, closing delimiter,
-/// method access, or operator immediately after a closing string literal (`"..." ;`, `")`,
-/// `",`, `"}`, `".`, `"=>`, etc.).
+/// indexing/block opener, method/range access, try operator, or binary operator immediately
+/// after a closing string/byte-string/raw-string literal (`"..." ;`, `b"..."[i]`,
+/// `if x == "..." {`, `"..."?`, `"...".len()`, `"..." - rhs`, `"=>`, etc.).
 pub(crate) fn is_post_string_delimiter_byte(byte: u8) -> bool {
     matches!(
         byte,
-        b';' | b',' | b')' | b']' | b'}' | b'.' | b'=' | b'!' | b'<' | b'>' | b'|' | b'&' | b'+'
+        b';' | b','
+            | b')'
+            | b']'
+            | b'}'
+            | b'['
+            | b'{'
+            | b'.'
+            | b'?'
+            | b'='
+            | b'!'
+            | b'<'
+            | b'>'
+            | b'|'
+            | b'&'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'^'
     )
 }
 
 /// Return `true` when `ident` can legally appear immediately after a closing string literal
-/// in valid Rust (`"..." as *const str`, `match s { "..." if cond => ... }`).
+/// in valid Rust (`"..." as *const str`, `match s { "..." if cond => ... }`,
+/// `let b"x" = b"..." else { ... };`).
 pub(crate) fn is_post_string_keyword(ident: &str) -> bool {
-    matches!(ident, "as" | "if")
+    matches!(ident, "as" | "if" | "else")
+}
+
+/// Return `true` when `b[start..]` is preceded immediately by a raw-identifier `r#` prefix.
+pub(crate) fn is_raw_ident_prefix(b: &[u8], start: usize) -> bool {
+    start >= 2
+        && b[start - 2] == b'r'
+        && b[start - 1] == b'#'
+        && (start == 2 || !is_ident_byte(b[start - 3]))
 }
 
 pub(crate) fn match_raw_string_open(b: &[u8], i: usize) -> Option<(usize, usize)> {
@@ -300,6 +329,19 @@ pub(crate) fn is_ident_byte(byte: u8) -> bool {
 /// is treated as a foreign-function ABI (P1-3).
 pub(crate) fn is_ffi_abi(abi: &str, undecodable: bool) -> bool {
     undecodable || abi != "Rust"
+}
+
+pub(crate) fn is_ffi_attr(ident: &str) -> bool {
+    matches!(
+        ident,
+        "link"
+            | "link_name"
+            | "link_ordinal"
+            | "no_mangle"
+            | "export_name"
+            | "link_section"
+            | "unsafe"
+    )
 }
 
 pub(crate) fn is_ffi_ident(ident: &str) -> bool {

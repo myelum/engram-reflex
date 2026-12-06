@@ -4183,3 +4183,339 @@ fn r9_p1_2_unchanged_extern_block_and_post_block_edits_stay_safe() {
         );
     }
 }
+
+// ---------- Terra R10 P1-1 & P1-2 Regression Tests ----------
+
+#[test]
+fn r10_p1_1_post_string_indexing_blocks_ops_and_keywords_keep_unsafe_finding() {
+    let must_detect = [
+        // Exact Terra R10 P1-1 repro (bare hunk without diff --git header): byte-string indexing
+        concat!(
+            "@@ -10,2 +10,3 @@\n",
+            " let s = \"\n",
+            "+[unsafe { 0 }];\n",
+            " \";\n",
+        ),
+        // Same with diff --git header
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " let s = \"\n",
+            "+[unsafe { 0 }];\n",
+            " \";\n",
+        ),
+        // Raw byte-string indexing
+        concat!(
+            "@@ -10,2 +10,3 @@\n",
+            " let r = br#\"\n",
+            "+[unsafe { 0 }];\n",
+            " \"#;\n",
+        ),
+        // Comment before `[unsafe { 0 }];`
+        concat!(
+            "@@ -10,2 +10,4 @@\n",
+            " let s = \"\n",
+            "+// index pre-hunk byte string\n",
+            "+[unsafe { 0 }];\n",
+            " \";\n",
+        ),
+        // Block body after `if x == "..."`
+        concat!(
+            "@@ -10,2 +10,3 @@\n",
+            " let s = \"\n",
+            "+{ unsafe {} }\n",
+            " \";\n",
+        ),
+        // `let-else` continuation after closing string literal
+        concat!(
+            "@@ -10,2 +10,3 @@\n",
+            " let s = \"\n",
+            "+else { unsafe {} };\n",
+            " \";\n",
+        ),
+        // Post-string operators (`?`, `-`, `*`, `/`, `%`, `^`)
+        concat!(
+            "@@ -10,2 +10,3 @@\n",
+            " let s = \"\n",
+            "+?; unsafe {}\n",
+            " \";\n",
+        ),
+        concat!(
+            "@@ -10,2 +10,3 @@\n",
+            " let s = \"\n",
+            "+- Local(unsafe { 0 });\n",
+            " \";\n",
+        ),
+        concat!(
+            "@@ -10,2 +10,3 @@\n",
+            " let s = \"\n",
+            "+^ Local(unsafe { 0 });\n",
+            " \";\n",
+        ),
+    ];
+    for diff in must_detect {
+        assert!(
+            extract_pr_v1_offline(diff)
+                .expect("parse post-string unsafe diff")
+                .uses_unsafe_ffi,
+            "valid post-string continuation + unsafe MUST NOT be pruned:\n{diff}"
+        );
+    }
+
+    let must_stay_safe = [
+        concat!(
+            "@@ -10,2 +10,3 @@\n",
+            " let s = \"\n",
+            "+unsafe {}\n",
+            " \";\n",
+        ),
+        concat!(
+            "@@ -10,2 +10,3 @@\n",
+            " let s = \"\n",
+            "+    static ERRNO: i32;\n",
+            " \";\n",
+        ),
+        concat!(
+            "@@ -10,2 +10,3 @@\n",
+            " let r = br#\"\n",
+            "+unsafe {}\n",
+            " \"#;\n",
+        ),
+    ];
+    for diff in must_stay_safe {
+        assert!(
+            !extract_pr_v1_offline(diff)
+                .expect("parse enclosed prose diff")
+                .uses_unsafe_ffi,
+            "enclosed string prose MUST stay false:\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r10_p1_2_omitted_opener_foreign_block_items_detected() {
+    let must_detect = [
+        // Exact Terra R10 P1-2 repro (bare hunk without diff --git header)
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing();\n",
+            "+    static ERRNO: i32;\n",
+            " }\n",
+        ),
+        // Same with diff --git header
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing();\n",
+            "+    static ERRNO: i32;\n",
+            " }\n",
+        ),
+        // Added mutable foreign static with array type containing `;` inside `[u8; 16]`
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing();\n",
+            "+    static mut BUF: [u8; 16];\n",
+            " }\n",
+        ),
+        // Added foreign `fn` and `type` inside omitted-opener extern block
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing();\n",
+            "+    fn added_ffi(x: i32) -> i32;\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing();\n",
+            "+    type Opaque;\n",
+            " }\n",
+        ),
+        // Middle of large extern block (no closing `}` in hunk)
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing();\n",
+            "+    fn added_mid();\n",
+            "     fn next_existing();\n",
+        ),
+        // Added parameter to multiline foreign `fn` signature
+        concat!(
+            "@@ -40,4 +40,5 @@\n",
+            "     fn existing(\n",
+            "         a: i32,\n",
+            "+        b: *const u8,\n",
+            "     ) -> i32;\n",
+            " }\n",
+        ),
+        // Added foreign `fn` after multiline pre-hunk `fn` parameter/return/where tails
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "         a: i32,\n",
+            "     ) -> i32;\n",
+            "+    fn added_after_tail();\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     -> i32;\n",
+            "+    fn added_after_ret();\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     where\n",
+            "         'a: 'static;\n",
+            "+    fn added_after_where();\n",
+            " }\n",
+        ),
+    ];
+    for diff in must_detect {
+        assert!(
+            extract_pr_v1_offline(diff)
+                .expect("parse omitted-opener foreign diff")
+                .uses_unsafe_ffi,
+            "omitted-opener foreign declaration MUST be detected:\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r10_p1_2_unambiguous_foreign_decls_comments_and_ffi_attrs_detected() {
+    let must_detect = [
+        // Added foreign item after pre-hunk block comment close
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     end of doc comment */\n",
+            "+    static ERRNO: i32;\n",
+            " }\n",
+        ),
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     end of doc comment */\n",
+            "+    fn added_after_comment();\n",
+            " }\n",
+        ),
+        // Added foreign item before `}` followed by safe Rust function after `}`
+        concat!(
+            "@@ -40,5 +40,6 @@\n",
+            "     fn existing();\n",
+            "+    fn added_before_close();\n",
+            " }\n",
+            " fn safe_after() {\n",
+            "     let x = 1;\n",
+            " }\n",
+        ),
+        // Unambiguous foreign-only declarations (pub fn;, safe fn;, C-variadic fn;)
+        "@@ -40,0 +41,1 @@\n+    pub(crate) fn c_entry(x: i32) -> i32;\n",
+        "@@ -40,0 +41,1 @@\n+    safe fn c_strlen(s: *const u8) -> usize;\n",
+        "@@ -40,0 +41,1 @@\n+    fn my_printf(fmt: *const u8, ...) -> i32;\n",
+        // FFI linkage attributes
+        "@@ -10,1 +10,2 @@\n+#[link_name = \"real_sym\"]\n fn existing();\n",
+        "@@ -10,1 +10,2 @@\n+#[no_mangle]\n pub fn exported() {}\n",
+        "@@ -10,1 +10,2 @@\n+#[export_name = \"c_api\"]\n pub fn exported() {}\n",
+        "@@ -10,1 +10,2 @@\n+#[unsafe(no_mangle)]\n pub fn exported() {}\n",
+    ];
+    for diff in must_detect {
+        assert!(
+            extract_pr_v1_offline(diff)
+                .expect("parse unambiguous foreign diff")
+                .uses_unsafe_ffi,
+            "unambiguous foreign declaration or FFI attribute MUST be detected:\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r10_p1_2_traits_normal_statics_structs_and_safe_code_stay_safe() {
+    let must_stay_safe = [
+        // Trait hunk header suppresses speculative extern block for private bodiless fn
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -40,2 +40,3 @@ trait MyTrait {\n",
+            "     fn existing();\n",
+            "+    fn added_method();\n",
+            " }\n",
+        ),
+        // Trait without header using `&self` receiver
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing(&self);\n",
+            "+    fn added_method(&mut self) -> usize;\n",
+            " }\n",
+        ),
+        // Trait without header using `Self` return type
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing() -> Self;\n",
+            "+    fn added_method() -> Self;\n",
+            " }\n",
+        ),
+        // Trait without header using generic type parameter `<T>`
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing<T>(x: T);\n",
+            "+    fn added_method<U>(y: U);\n",
+            " }\n",
+        ),
+        // Trait with default method body
+        concat!(
+            "@@ -40,4 +40,5 @@\n",
+            "     fn default_impl() {\n",
+            "         let x = 1;\n",
+            "     }\n",
+            "+    fn other();\n",
+            " }\n",
+        ),
+        // Normal initialized statics (including array type with `;`)
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            " static A: i32 = 1;\n",
+            "+static B: [u8; 4] = [0; 4];\n",
+        ),
+        // Normal functions with bodies
+        concat!("@@ -40,2 +40,3 @@\n", " fn a() {}\n", "+fn b() {}\n",),
+        // Struct and tuple-struct fields with `pub` and `fn()` pointer types
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     pub a: i32,\n",
+            "+    pub b: fn(i32) -> i32,\n",
+            " }\n",
+        ),
+        "@@ -40,1 +40,2 @@\n+pub struct Holder(pub fn(i32));\n",
+        // `'static` lifetime and `#![forbid(unsafe_code)]`
+        "@@ -1,1 +1,2 @@\n+#![forbid(unsafe_code)]\n+pub fn ok(s: &'static str) -> &'static str { s }\n",
+        // Comment-only addition inside omitted extern block
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing();\n",
+            "+    // documentation note\n",
+            " }\n",
+        ),
+        // Safe code added AFTER closing `}` of omitted extern block
+        concat!(
+            "@@ -40,3 +40,4 @@\n",
+            "     fn existing();\n",
+            " }\n",
+            "+let safe = 1;\n",
+        ),
+        // Signature-only `-U0` edit to a normal function whose `{` lies below the hunk
+        concat!(
+            "@@ -40,1 +40,1 @@\n",
+            "-fn normal(a: i32) -> i32\n",
+            "+fn normal(a: i32, b: i32) -> i32\n",
+        ),
+    ];
+    for diff in must_stay_safe {
+        assert!(
+            !extract_pr_v1_offline(diff)
+                .expect("parse safe diff")
+                .uses_unsafe_ffi,
+            "trait / normal static / struct / safe edit MUST stay false:\n{diff}"
+        );
+    }
+}

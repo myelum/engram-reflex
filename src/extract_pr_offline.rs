@@ -6,6 +6,10 @@ use crate::cargo_ffi_scan::{CargoTomlScanner, scan_cargo_lock_hunk, scan_cargo_t
 use crate::extract_offline::strip_ansi;
 use crate::extract_schema::PrV1;
 use crate::rust_diff_lexer::{InitialLexState, RustDiffLexer};
+use crate::rust_foreign_items::{
+    hunk_may_contain_foreign_decl, hunk_may_contain_unambiguous_foreign,
+    scan_speculative_extern_block,
+};
 
 /// Upper bound on speculative pre-hunk initial states before conservatively flagging uncertainty.
 const MAX_HUNK_INITIAL_STATES: usize = 512;
@@ -87,19 +91,34 @@ fn parse_hunk_new_start(header: &str) -> Option<usize> {
         .flatten()
 }
 
-/// Extract an enclosing `extern ... {` block header from a git unified diff hunk line
-/// (e.g. `@@ -40,3 +40,4 @@ extern "C" {`) so added items inside a foreign block whose
-/// opener fell above the hunk are still scanned as foreign declarations.
-fn parse_hunk_header_extern_context(header: &str) -> Option<&str> {
-    let rest = header.strip_prefix("@@ ")?;
-    let close = rest.find("@@")?;
+enum HunkHeaderContext<'a> {
+    None,
+    ExternBlock(&'a str),
+    TraitBlock,
+}
+
+/// Inspect a git unified diff hunk header (`@@ -old +new @@ <ctx>`) to detect
+/// an enclosing `extern ... {` foreign block or an enclosing `trait` block.
+fn parse_hunk_header_context(header: &str) -> HunkHeaderContext<'_> {
+    let Some(rest) = header.strip_prefix("@@ ") else {
+        return HunkHeaderContext::None;
+    };
+    let Some(close) = rest.find("@@") else {
+        return HunkHeaderContext::None;
+    };
     let ctx = rest[close + 2..].trim();
-    if ctx.is_empty() || !ctx.contains("extern") {
-        return None;
+    if ctx.is_empty() || (!ctx.contains("extern") && !ctx.contains("trait")) {
+        return HunkHeaderContext::None;
     }
     let mut lexer = RustDiffLexer::new();
     lexer.lex_line_with_flag(ctx, false);
-    lexer.in_extern_block().then_some(ctx)
+    if lexer.in_extern_block() {
+        HunkHeaderContext::ExternBlock(ctx)
+    } else if lexer.saw_trait_keyword() {
+        HunkHeaderContext::TraitBlock
+    } else {
+        HunkHeaderContext::None
+    }
 }
 
 fn detect_unsafe_ffi(text: &str) -> bool {
@@ -107,15 +126,22 @@ fn detect_unsafe_ffi(text: &str) -> bool {
     let mut raw_cargo = CargoTomlScanner::new();
     let mut in_unified_hunk = false;
     let mut hunk_starts_at_line_one = false;
+    let mut header_forbids_extern = false;
     let mut file_kind = DiffFileKind::Unknown;
     let mut hunk_post_lines: Vec<(bool, &str)> = Vec::new();
 
     for raw_line in text.lines() {
         if raw_line.starts_with("diff --git ") || raw_line.starts_with("+++ ") {
-            if flush_hunk(&mut hunk_post_lines, file_kind, hunk_starts_at_line_one) {
+            if flush_hunk(
+                &mut hunk_post_lines,
+                file_kind,
+                hunk_starts_at_line_one,
+                header_forbids_extern,
+            ) {
                 return true;
             }
             in_unified_hunk = false;
+            header_forbids_extern = false;
             raw_lexer = RustDiffLexer::new();
             raw_cargo = CargoTomlScanner::new();
             if let Some(kind) = parse_diff_file_kind(raw_line) {
@@ -127,15 +153,23 @@ fn detect_unsafe_ffi(text: &str) -> bool {
             continue;
         }
         if raw_line.starts_with("@@ ") {
-            if flush_hunk(&mut hunk_post_lines, file_kind, hunk_starts_at_line_one) {
+            if flush_hunk(
+                &mut hunk_post_lines,
+                file_kind,
+                hunk_starts_at_line_one,
+                header_forbids_extern,
+            ) {
                 return true;
             }
             in_unified_hunk = true;
             hunk_starts_at_line_one = parse_hunk_new_start(raw_line) == Some(1);
-            if matches!(file_kind, DiffFileKind::Rust | DiffFileKind::Unknown)
-                && let Some(header_ctx) = parse_hunk_header_extern_context(raw_line)
-            {
-                hunk_post_lines.push((false, header_ctx));
+            header_forbids_extern = false;
+            if matches!(file_kind, DiffFileKind::Rust | DiffFileKind::Unknown) {
+                match parse_hunk_header_context(raw_line) {
+                    HunkHeaderContext::ExternBlock(ctx) => hunk_post_lines.push((false, ctx)),
+                    HunkHeaderContext::TraitBlock => header_forbids_extern = true,
+                    HunkHeaderContext::None => {}
+                }
             }
             continue;
         }
@@ -167,7 +201,12 @@ fn detect_unsafe_ffi(text: &str) -> bool {
             }
         }
     }
-    flush_hunk(&mut hunk_post_lines, file_kind, hunk_starts_at_line_one)
+    flush_hunk(
+        &mut hunk_post_lines,
+        file_kind,
+        hunk_starts_at_line_one,
+        header_forbids_extern,
+    )
 }
 
 /// Evaluate a unified diff hunk's post-image (`' '` context + `'+'` added lines) using the
@@ -176,31 +215,45 @@ fn flush_hunk(
     hunk_post_lines: &mut Vec<(bool, &str)>,
     file_kind: DiffFileKind,
     starts_at_line_one: bool,
+    header_forbids_extern: bool,
 ) -> bool {
     if hunk_post_lines.is_empty() {
         return false;
     }
+    let allow_foreign_block =
+        matches!(file_kind, DiffFileKind::Rust | DiffFileKind::Unknown) && !header_forbids_extern;
     let detected = match file_kind {
         DiffFileKind::CargoToml => scan_cargo_toml_hunk(hunk_post_lines, starts_at_line_one),
         DiffFileKind::CargoLock => scan_cargo_lock_hunk(hunk_post_lines, starts_at_line_one),
         DiffFileKind::Rust | DiffFileKind::Unknown | DiffFileKind::Other => {
-            scan_rust_hunk(hunk_post_lines, starts_at_line_one)
+            scan_rust_hunk(hunk_post_lines, starts_at_line_one, allow_foreign_block)
         }
     };
     hunk_post_lines.clear();
     detected
 }
 
-fn scan_rust_hunk(hunk_post_lines: &[(bool, &str)], starts_at_line_one: bool) -> bool {
-    if !hunk_post_lines.iter().any(|(is_added, _)| *is_added)
-        || !hunk_mentions_unsafe_or_ffi(hunk_post_lines)
-    {
+fn scan_rust_hunk(
+    hunk_post_lines: &[(bool, &str)],
+    starts_at_line_one: bool,
+    allow_foreign_block: bool,
+) -> bool {
+    if !hunk_post_lines.iter().any(|(is_added, _)| *is_added) {
         return false;
+    }
+    let mentions_marker = hunk_mentions_unsafe_or_ffi(hunk_post_lines);
+    let may_be_foreign = allow_foreign_block && hunk_may_contain_foreign_decl(hunk_post_lines);
+    let may_be_unambiguous_foreign = hunk_may_contain_unambiguous_foreign(hunk_post_lines);
+    if !mentions_marker && !may_be_foreign && !may_be_unambiguous_foreign {
+        return false;
+    }
+    if !starts_at_line_one && may_be_foreign && scan_speculative_extern_block(hunk_post_lines) {
+        return true;
     }
     let Some(candidates) = collect_candidate_initial_states(hunk_post_lines, starts_at_line_one)
     else {
         // Fail closed when added unsafe/FFI markers appear in a hunk exceeding state bounds.
-        return true;
+        return mentions_marker || may_be_unambiguous_foreign;
     };
     for init in candidates {
         let mut lexer = RustDiffLexer::with_initial(init);
@@ -218,10 +271,12 @@ fn scan_rust_hunk(hunk_post_lines: &[(bool, &str)], starts_at_line_one: bool) ->
 }
 
 fn hunk_mentions_unsafe_or_ffi(hunk_post_lines: &[(bool, &str)]) -> bool {
-    const TOKENS: [&str; 10] = [
+    const TOKENS: [&str; 12] = [
         "unsafe",
         "extern",
         "link",
+        "no_mangle",
+        "export_name",
         "windows_sys",
         "winapi",
         "libc",

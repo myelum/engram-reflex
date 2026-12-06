@@ -2,16 +2,17 @@
 //!
 //! Tracks nested `/* /* */ */` block comments, `"..."`/`b"..."`/`c"..."` escaped strings,
 //! `r#"..."#`/`br#"..."#` raw strings (including raw and escaped ABI literals like `extern r"C"`
-//! and `extern "\x43"`), and char/byte literals across lines without scanning string or comment
-//! contents as code.
+//! and `extern "\x43"`), char/byte literals, explicit `extern` blocks, and foreign-item
+//! declarations across lines without scanning string or comment contents as code.
 
+use crate::rust_diff_string::{StringCloseResult, StringKind, StringMode, StringScanner};
 use crate::rust_diff_tokens::{
-    advance_block_comment, decode_rust_string_escape, is_ffi_abi, is_ffi_ident, is_ident_byte,
-    is_ident_start, is_line_continuation_backslash, is_post_string_delimiter_byte,
-    is_post_string_keyword, is_value_introducer_byte, is_value_introducer_ident,
-    looks_like_in_hunk_string_opener, looks_like_string_closer_tail, match_char_or_byte_literal,
-    match_prefixed_normal_string_open, match_raw_string_close, match_raw_string_open,
+    advance_block_comment, is_ffi_attr, is_ffi_ident, is_ident_byte, is_ident_start,
+    is_post_string_delimiter_byte, is_post_string_keyword, is_raw_ident_prefix,
+    is_value_introducer_byte, is_value_introducer_ident, looks_like_in_hunk_string_opener,
+    match_char_or_byte_literal,
 };
+use crate::rust_foreign_block::ForeignBlockTracker;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InitialLexState {
@@ -19,33 +20,6 @@ pub(crate) enum InitialLexState {
     InNormalString,
     InRawString(usize),
     InBlockComment(usize),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StringKind {
-    Normal,
-    Raw(usize),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct StringMode {
-    kind: StringKind,
-    capture_abi: bool,
-    abi_from_added: bool,
-    opened_closer_like: bool,
-    skip_leading_ws: bool,
-}
-
-impl StringMode {
-    fn plain(kind: StringKind) -> Self {
-        Self {
-            kind,
-            capture_abi: false,
-            abi_from_added: false,
-            opened_closer_like: false,
-            skip_leading_ws: false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,12 +43,12 @@ enum SpeculativeCloseState {
 pub(crate) struct RustDiffLexer {
     block_comment_depth: usize,
     extern_block_brace_depth: usize,
-    string_mode: Option<StringMode>,
-    abi_buf: String,
-    abi_undecodable: bool,
+    strings: StringScanner,
     prev: PrevToken,
     after_value_introducer: bool,
     spec_state: SpeculativeCloseState,
+    saw_trait: bool,
+    foreign: ForeignBlockTracker,
 }
 
 impl RustDiffLexer {
@@ -99,15 +73,42 @@ impl RustDiffLexer {
                 (depth, None, SpeculativeCloseState::Inactive)
             }
         };
+        Self::build(
+            block_comment_depth,
+            string_mode,
+            spec_state,
+            ForeignBlockTracker::new_unambiguous(),
+        )
+    }
+
+    pub(crate) fn with_speculative_extern(
+        block_comment_depth: usize,
+        mid_fn_parens: usize,
+        mid_return: bool,
+    ) -> Self {
+        Self::build(
+            block_comment_depth,
+            None,
+            SpeculativeCloseState::Inactive,
+            ForeignBlockTracker::new_speculative_extern(mid_fn_parens, mid_return),
+        )
+    }
+
+    fn build(
+        block_comment_depth: usize,
+        string_mode: Option<StringMode>,
+        spec_state: SpeculativeCloseState,
+        foreign: ForeignBlockTracker,
+    ) -> Self {
         Self {
             block_comment_depth,
             extern_block_brace_depth: 0,
-            string_mode,
-            abi_buf: String::new(),
-            abi_undecodable: false,
+            strings: StringScanner::new(string_mode),
             prev: PrevToken::None,
             after_value_introducer: false,
             spec_state,
+            saw_trait: false,
+            foreign,
         }
     }
 
@@ -115,15 +116,23 @@ impl RustDiffLexer {
         self.extern_block_brace_depth > 0
     }
 
+    pub(crate) fn saw_trait_keyword(&self) -> bool {
+        self.saw_trait
+    }
+
+    pub(crate) fn speculative_extern_found(&self) -> bool {
+        self.foreign.speculative_extern_found()
+    }
+
     /// Return `true` only when a speculative pre-hunk string state exhibits inverted quote
     /// parity across an enclosed in-hunk string literal: its initial speculative close landed
     /// on an unmistakable in-hunk string opener (e.g. `let s = "`, `let r = r#"`), the first
-    /// real token after that close was NOT a valid post-string delimiter/operator (e.g. `;`,
-    /// `)`, `,`, `}`, `.`, `=>`, `as`, `if`), AND it ended inside an unclosed closer-like quote
-    /// (e.g. `";`, `"#;`) not preceded by a value introducer.
+    /// real token after that close was NOT a valid post-string delimiter/operator/keyword,
+    /// AND it ended inside an unclosed closer-like quote (e.g. `";`, `"#;`) not preceded by
+    /// a value introducer.
     pub(crate) fn ended_in_closer_like_string(&self) -> bool {
         self.spec_state == SpeculativeCloseState::LikelyInvertedParity
-            && self.string_mode.is_some_and(|m| m.opened_closer_like)
+            && self.strings.opened_closer_like()
     }
 
     fn note_code_token(&mut self, valid_after_string: bool, record_unsafe: bool) -> bool {
@@ -149,8 +158,8 @@ impl RustDiffLexer {
         let mut i = 0;
         let mut found = false;
         while i < b.len() {
-            if let Some(mode) = self.string_mode {
-                found |= self.advance_in_string(line, &mut i, mode, record_unsafe);
+            if self.strings.is_in_string() {
+                found |= self.advance_in_string(line, &mut i, record_unsafe);
                 continue;
             }
             if self.block_comment_depth > 0 {
@@ -169,25 +178,23 @@ impl RustDiffLexer {
                 i += 2;
                 continue;
             }
-            if let Some(after_open) = self.try_open_string(line, b, i, record_unsafe) {
+            if let Some(after_open) = self.try_open_string(line, i, record_unsafe) {
                 found |= self.note_code_token(false, record_unsafe);
+                self.foreign.on_literal(record_unsafe);
                 i = after_open;
                 continue;
             }
             if let Some(after_char) = match_char_or_byte_literal(b, i) {
                 found |= self.note_code_token(false, record_unsafe);
+                self.foreign.on_literal(record_unsafe);
                 self.prev = PrevToken::None;
                 self.after_value_introducer = false;
                 i = after_char;
                 continue;
             }
-            if i + 1 < b.len() && b[i] == b'#' && b[i + 1] == b'[' {
-                found |= self.note_code_token(false, record_unsafe);
-                self.prev = PrevToken::AttrOpen {
-                    from_added: record_unsafe,
-                };
-                self.after_value_introducer = false;
-                i += 2;
+            if let Some((next_i, hit)) = self.try_multi_byte_punct(b, i, record_unsafe) {
+                found |= hit;
+                i = next_i;
                 continue;
             }
             if b[i] == b'{' {
@@ -198,6 +205,7 @@ impl RustDiffLexer {
             if b[i] == b'}' {
                 self.extern_block_brace_depth = self.extern_block_brace_depth.saturating_sub(1);
                 found |= self.note_code_token(true, record_unsafe);
+                found |= self.foreign.on_punct(b'}', record_unsafe);
                 self.prev = PrevToken::None;
                 self.after_value_introducer = false;
                 i += 1;
@@ -210,11 +218,20 @@ impl RustDiffLexer {
                     i += 1;
                 }
                 let ident = &line[start..i];
-                found |= self.note_code_token(is_post_string_keyword(ident), record_unsafe);
-                found |= self.handle_ident(ident, record_unsafe);
+                let after_apos = start > 0 && b[start - 1] == b'\'';
+                let is_raw = is_raw_ident_prefix(b, start);
+                found |= self.note_code_token(
+                    !after_apos && !is_raw && is_post_string_keyword(ident),
+                    record_unsafe,
+                );
+                found |= self
+                    .foreign
+                    .on_ident(ident, after_apos, is_raw, record_unsafe);
+                found |= self.handle_ident(ident, after_apos, is_raw, record_unsafe);
                 continue;
             }
             found |= self.note_code_token(is_post_string_delimiter_byte(b[i]), record_unsafe);
+            found |= self.foreign.on_punct(b[i], record_unsafe);
             self.prev = PrevToken::None;
             self.after_value_introducer = is_value_introducer_byte(b[i]);
             i += 1;
@@ -222,8 +239,88 @@ impl RustDiffLexer {
         found
     }
 
+    fn try_multi_byte_punct(
+        &mut self,
+        b: &[u8],
+        i: usize,
+        record_unsafe: bool,
+    ) -> Option<(usize, bool)> {
+        if i + 1 < b.len() && b[i] == b'#' && b[i + 1] == b'[' {
+            let hit = self.note_code_token(false, record_unsafe);
+            self.foreign.on_attr_open(false, record_unsafe);
+            self.prev = PrevToken::AttrOpen {
+                from_added: record_unsafe,
+            };
+            self.after_value_introducer = false;
+            return Some((i + 2, hit));
+        }
+        if i + 2 < b.len() && b[i] == b'#' && b[i + 1] == b'!' && b[i + 2] == b'[' {
+            let hit = self.note_code_token(false, record_unsafe);
+            self.foreign.on_attr_open(true, record_unsafe);
+            self.prev = PrevToken::None;
+            self.after_value_introducer = false;
+            return Some((i + 3, hit));
+        }
+        if i + 2 < b.len() && b[i] == b'.' && b[i + 1] == b'.' && b[i + 2] == b'.' {
+            let hit =
+                self.note_code_token(true, record_unsafe) | self.foreign.on_ellipsis(record_unsafe);
+            self.prev = PrevToken::None;
+            self.after_value_introducer = false;
+            return Some((i + 3, hit));
+        }
+        if i + 1 < b.len() && matches!(b[i], b'-' | b'=') && b[i + 1] == b'>' {
+            let hit =
+                self.note_code_token(true, record_unsafe) | self.foreign.on_arrow(record_unsafe);
+            self.prev = PrevToken::None;
+            self.after_value_introducer = true;
+            return Some((i + 2, hit));
+        }
+        None
+    }
+
+    fn try_open_string(&mut self, line: &str, i: usize, record_unsafe: bool) -> Option<usize> {
+        let extern_from_added = match self.prev {
+            PrevToken::Extern { from_added } => Some(from_added),
+            _ => None,
+        };
+        let allow_closer_like =
+            self.spec_state != SpeculativeCloseState::Inactive && !self.after_value_introducer;
+        let after_open =
+            self.strings
+                .try_open(line, i, extern_from_added, allow_closer_like, record_unsafe)?;
+        self.prev = PrevToken::None;
+        Some(after_open)
+    }
+
+    fn advance_in_string(&mut self, line: &str, i: &mut usize, record_unsafe: bool) -> bool {
+        let StringCloseResult::Closed { quote_pos, abi } =
+            self.strings.advance(line, i, record_unsafe)
+        else {
+            return false;
+        };
+        if self.spec_state == SpeculativeCloseState::AwaitingClose {
+            self.spec_state = if looks_like_in_hunk_string_opener(line, quote_pos) {
+                SpeculativeCloseState::ClosedLikeOpenerAwaitingToken
+            } else {
+                SpeculativeCloseState::ValidPreHunkClose
+            };
+        }
+        self.after_value_introducer = false;
+        if let Some(abi) = abi {
+            if abi.is_ffi && abi.effective_added {
+                return true;
+            }
+            self.prev = PrevToken::ExternAbi {
+                from_added: abi.effective_added,
+                is_ffi: abi.is_ffi,
+            };
+        }
+        false
+    }
+
     fn handle_open_brace(&mut self, record_unsafe: bool) -> bool {
-        let mut found = self.note_code_token(false, record_unsafe);
+        let mut found = self.note_code_token(true, record_unsafe);
+        found |= self.foreign.on_punct(b'{', record_unsafe);
         if self.extern_block_brace_depth > 0 {
             self.extern_block_brace_depth = self.extern_block_brace_depth.saturating_add(1);
         } else {
@@ -241,168 +338,24 @@ impl RustDiffLexer {
         found
     }
 
-    fn enter_string(
+    fn handle_ident(
         &mut self,
-        kind: StringKind,
-        allow_abi: bool,
-        opened_closer_like: bool,
-        record_unsafe: bool,
-    ) {
-        let (capture_abi, abi_from_added) = match self.prev {
-            PrevToken::Extern { from_added } if allow_abi => (true, from_added || record_unsafe),
-            _ => (false, false),
-        };
-        self.prev = PrevToken::None;
-        self.abi_buf.clear();
-        self.abi_undecodable = false;
-        self.string_mode = Some(StringMode {
-            kind,
-            capture_abi,
-            abi_from_added,
-            opened_closer_like,
-            skip_leading_ws: false,
-        });
-    }
-
-    fn try_open_string(
-        &mut self,
-        line: &str,
-        b: &[u8],
-        i: usize,
-        record_unsafe: bool,
-    ) -> Option<usize> {
-        if let Some((hashes, after_open)) = match_raw_string_open(b, i) {
-            self.enter_string(StringKind::Raw(hashes), b[i] == b'r', false, record_unsafe);
-            return Some(after_open);
-        }
-        if let Some(after_open) = match_prefixed_normal_string_open(b, i) {
-            self.prev = PrevToken::None;
-            self.string_mode = Some(StringMode::plain(StringKind::Normal));
-            return Some(after_open);
-        }
-        if b[i] == b'"' {
-            let closer_like = self.spec_state != SpeculativeCloseState::Inactive
-                && !self.after_value_introducer
-                && looks_like_string_closer_tail(&line[i + 1..]);
-            self.enter_string(StringKind::Normal, true, closer_like, record_unsafe);
-            return Some(i + 1);
-        }
-        None
-    }
-
-    fn advance_in_string(
-        &mut self,
-        line: &str,
-        i: &mut usize,
-        mut mode: StringMode,
+        ident: &str,
+        after_apos: bool,
+        is_raw: bool,
         record_unsafe: bool,
     ) -> bool {
-        let b = line.as_bytes();
-        let effective_added = mode.abi_from_added || record_unsafe;
-        if mode.skip_leading_ws {
-            while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r') {
-                *i += 1;
-            }
-            if *i < b.len() {
-                mode.skip_leading_ws = false;
-            }
+        if after_apos {
+            self.prev = PrevToken::None;
+            self.after_value_introducer = false;
+            return false;
         }
-        while *i < b.len() {
-            match mode.kind {
-                StringKind::Normal if b[*i] == b'\\' => {
-                    if is_line_continuation_backslash(b, *i) {
-                        mode.skip_leading_ws = true;
-                        *i = b.len();
-                        break;
-                    }
-                    match decode_rust_string_escape(b, *i) {
-                        Some((decoded, next_i)) => {
-                            if mode.capture_abi {
-                                self.push_abi_char(decoded);
-                            }
-                            *i = next_i;
-                        }
-                        None => {
-                            self.abi_undecodable |= mode.capture_abi;
-                            *i += 2;
-                        }
-                    }
-                    continue;
-                }
-                StringKind::Normal if b[*i] == b'"' => {
-                    self.record_speculative_initial_close(line, *i);
-                    *i += 1;
-                    return self.close_string(mode.capture_abi, effective_added);
-                }
-                StringKind::Raw(hashes) => {
-                    if let Some(after) = match_raw_string_close(b, *i, hashes) {
-                        self.record_speculative_initial_close(line, *i);
-                        *i = after;
-                        return self.close_string(mode.capture_abi, effective_added);
-                    }
-                }
-                StringKind::Normal => {}
-            }
-            if mode.capture_abi {
-                if b[*i] < 0x80 {
-                    self.push_abi_char(b[*i] as char);
-                } else {
-                    self.abi_undecodable = true;
-                }
-            }
-            *i += 1;
+        self.after_value_introducer = !is_raw && is_value_introducer_ident(ident);
+        if !is_raw && ident == "trait" {
+            self.saw_trait = true;
         }
-        if mode.capture_abi {
-            if !mode.skip_leading_ws {
-                self.push_abi_char('\n');
-            }
-            if effective_added {
-                mode.abi_from_added = true;
-            }
-        }
-        self.string_mode = Some(mode);
-        false
-    }
-
-    fn record_speculative_initial_close(&mut self, line: &str, quote_pos: usize) {
-        if self.spec_state == SpeculativeCloseState::AwaitingClose {
-            self.spec_state = if looks_like_in_hunk_string_opener(line, quote_pos) {
-                SpeculativeCloseState::ClosedLikeOpenerAwaitingToken
-            } else {
-                SpeculativeCloseState::ValidPreHunkClose
-            };
-        }
-    }
-
-    fn push_abi_char(&mut self, ch: char) {
-        if self.abi_buf.len() + ch.len_utf8() <= 32 {
-            self.abi_buf.push(ch);
-        } else {
-            self.abi_undecodable = true;
-        }
-    }
-
-    fn close_string(&mut self, capture_abi: bool, effective_added: bool) -> bool {
-        self.string_mode = None;
-        self.after_value_introducer = false;
-        if capture_abi {
-            let is_ffi = is_ffi_abi(&self.abi_buf, self.abi_undecodable);
-            if is_ffi && effective_added {
-                return true;
-            }
-            // Retain `extern "ABI"` across whitespace/comments/lines so a following
-            // added `fn` (when FFI) or `{` (any foreign block) is still detected.
-            self.prev = PrevToken::ExternAbi {
-                from_added: effective_added,
-                is_ffi,
-            };
-        }
-        false
-    }
-
-    fn handle_ident(&mut self, ident: &str, record_unsafe: bool) -> bool {
-        self.after_value_introducer = is_value_introducer_ident(ident);
-        if let PrevToken::Unsafe { from_added } = self.prev
+        if !is_raw
+            && let PrevToken::Unsafe { from_added } = self.prev
             && matches!(ident, "fn" | "impl" | "trait" | "extern")
         {
             self.prev = if ident == "extern" {
@@ -414,18 +367,20 @@ impl RustDiffLexer {
             };
             return from_added || record_unsafe;
         }
-        if let PrevToken::Extern { from_added }
-        | PrevToken::ExternAbi {
-            from_added,
-            is_ffi: true,
-        } = self.prev
+        if !is_raw
+            && let PrevToken::Extern { from_added }
+            | PrevToken::ExternAbi {
+                from_added,
+                is_ffi: true,
+            } = self.prev
             && ident == "fn"
         {
             self.prev = PrevToken::None;
             return from_added || record_unsafe;
         }
-        if let PrevToken::AttrOpen { from_added } = self.prev
-            && ident == "link"
+        if !is_raw
+            && let PrevToken::AttrOpen { from_added } = self.prev
+            && is_ffi_attr(ident)
         {
             self.prev = PrevToken::None;
             return from_added || record_unsafe;
@@ -434,14 +389,18 @@ impl RustDiffLexer {
             self.prev = PrevToken::None;
             return record_unsafe;
         }
-        self.prev = match ident {
-            "unsafe" => PrevToken::Unsafe {
-                from_added: record_unsafe,
-            },
-            "extern" => PrevToken::Extern {
-                from_added: record_unsafe,
-            },
-            _ => PrevToken::None,
+        self.prev = if is_raw {
+            PrevToken::None
+        } else {
+            match ident {
+                "unsafe" => PrevToken::Unsafe {
+                    from_added: record_unsafe,
+                },
+                "extern" => PrevToken::Extern {
+                    from_added: record_unsafe,
+                },
+                _ => PrevToken::None,
+            }
         };
         false
     }
