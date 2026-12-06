@@ -1175,3 +1175,50 @@ fn decide_binary_emits_stderr_warning_when_protected_exceed_top_k() {
         "expected stderr budget warning, got: {stderr:?}"
     );
 }
+
+#[test]
+fn decide_binary_non_rerank_commands_preserve_stdout_error_envelope() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_decide"));
+    let tmp = TempDir::new().expect("tempdir");
+    let bad_cfg = tmp.path().join("bad.json");
+    std::fs::write(&bad_cfg, r#"{"secrets_file":"/tmp/anthropic.env"}"#).expect("write");
+
+    let ask_out = std::process::Command::new(&bin)
+        .args([
+            "--compact",
+            "--config",
+            bad_cfg.to_str().expect("utf8"),
+            "ask",
+            "--input",
+            "hello",
+            "--noul",
+            "q=Is ok?",
+        ])
+        .output()
+        .expect("run decide ask bad config");
+    assert!(!ask_out.status.success());
+    let ask_json: Value =
+        serde_json::from_slice(&ask_out.stdout).expect("ask error json on stdout");
+    assert_eq!(ask_json["ok"], false);
+    assert!(
+        ask_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("anthropic.env")
+    );
+
+    let review_out = std::process::Command::new(&bin)
+        .args(["--compact", "review-risk"])
+        .output()
+        .expect("run decide review-risk without input");
+    assert!(!review_out.status.success());
+    let review_json: Value =
+        serde_json::from_slice(&review_out.stdout).expect("review-risk error json on stdout");
+    assert_eq!(review_json["ok"], false);
+    assert!(
+        review_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--input or --repo")
+    );
+}

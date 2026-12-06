@@ -11,6 +11,7 @@ use serde_json::json;
 
 fn main() -> ExitCode {
     let parsed = cli::Cli::parse();
+    let fail_closed_stderr_only = matches!(parsed.command, cli::Commands::RerankEngram { .. });
     match cli::execute_cli(&parsed, None) {
         Ok((payload, code)) => {
             println!("{}", cli_io::format_json(&payload, parsed.compact));
@@ -22,7 +23,12 @@ fn main() -> ExitCode {
         }
         Err(err) => {
             let payload = json!({ "ok": false, "error": err });
-            eprintln!("{}", cli_io::format_json(&payload, parsed.compact));
+            let formatted = cli_io::format_json(&payload, parsed.compact);
+            if fail_closed_stderr_only {
+                eprintln!("{formatted}");
+            } else {
+                println!("{formatted}");
+            }
             ExitCode::FAILURE
         }
     }
