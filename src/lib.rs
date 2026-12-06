@@ -9,8 +9,15 @@
 pub mod client;
 pub mod config;
 pub mod envelope;
+pub mod extract;
+pub mod extract_offline;
+pub mod extract_schema;
 pub mod media;
+pub mod param_profiles;
 pub mod rerank;
+pub mod route;
+pub mod route_catalog;
+pub mod route_offline;
 pub mod secret;
 pub mod types;
 mod wire;
@@ -25,10 +32,33 @@ pub use config::{
 pub use envelope::{
     ENGRAM_ENVELOPE_VERSION, is_protected_memory, is_protected_tag, validate_engram_envelope,
 };
+pub use extract::{
+    DEFAULT_EXTRACT_TIMEOUT_MS, ExtractBackend, ExtractOptions, ExtractResult, ExtractSchema,
+    ExtractedData, FailureV1, MAX_EXTRACT_INPUT_CHARS, PrV1, extract, json_schema_for,
+    parse_strict_data,
+};
+pub use extract_offline::{extract_failure_v1_offline, extract_pr_v1_offline, strip_ansi};
 pub use media::{ContentBlock, MAX_MEDIA_BYTES, MAX_PDF_BYTES, build_media_block};
+pub use param_profiles::{
+    DECIDE_EXTRACT_MODEL_ENV, DECIDE_RERANK_MODEL_ENV, DECIDE_ROUTE_MODEL_ENV,
+    DEFAULT_EXTRACT_FALLBACK_MODEL, DEFAULT_EXTRACT_MODEL, DEFAULT_RERANK_FALLBACK_MODEL,
+    DEFAULT_RERANK_MODEL, DEFAULT_ROUTE_FALLBACK_MODEL, DEFAULT_ROUTE_MODEL, ModelParamProfile,
+    OPENROUTER_CHAT_URL, ProviderRouting, ReasoningConfig, ReasoningPolicy, ZdrChatPayload,
+    build_zdr_chat_payload, derive_chat_completions_url, resolve_env_model_with,
+};
 pub use rerank::{
     MAX_MEMORY_SNIPPET_CHARS, MemoryScore, RerankDryRunStats, RerankResult, RerankStats,
     rerank_engram,
+};
+pub use route::{
+    DEFAULT_ROUTE_MIN_SCORE, DEFAULT_ROUTE_TIMEOUT_MS, MAX_SELECTED_PLAYBOOKS, NOUL_RISK_THRESHOLD,
+    PlaybookScore, PlaybookSpec, RouteBackend, RouteOptions, RouteResult, Tier, route_atom,
+    route_with_catalogs,
+};
+pub use route_offline::{
+    DEFAULT_PLAYBOOKS_DIR, DEFAULT_ROLES_PATH, RoleEntry, RolePoolEntry, RolesCatalog,
+    builtin_playbooks, clamp_tier_upward, detect_deterministic_risk_flags, load_playbooks,
+    load_roles_catalog, score_playbooks_offline, select_mcp_profile,
 };
 pub use secret::{SecretString, expand_tilde, expand_tilde_with_env, load_api_key, redact_secrets};
 pub use types::{

@@ -8,6 +8,9 @@ use serde_json::Value;
 use crate::client::Client;
 use crate::config::Provider;
 use crate::envelope::{is_protected_memory, replace_hot_items, validate_engram_envelope};
+use crate::param_profiles::{
+    DECIDE_RERANK_MODEL_ENV, DEFAULT_RERANK_FALLBACK_MODEL, resolve_env_model_with,
+};
 use crate::types::{DecisionRequest, DecisionResponse, Question};
 use crate::workflows::{WorkflowOptions, truncate_chars_owned};
 
@@ -146,8 +149,18 @@ pub fn rerank_engram(
     }
 
     let req = build_rerank_request(task, &candidates, opts);
+    let primary_model = resolve_env_model_with(
+        opts.model.as_deref(),
+        DECIDE_RERANK_MODEL_ENV,
+        &client.config().default_text_model,
+        |name| std::env::var(name).ok(),
+    );
     if opts.dry_run {
-        let (provider, model) = client.resolve_route(&req);
+        let mut preview_req = req.clone();
+        if preview_req.model.is_none() {
+            preview_req.model = Some(primary_model);
+        }
+        let (provider, model) = client.resolve_route(&preview_req);
         return Ok(RerankResult::DryRun {
             ok: true,
             dry_run: true,
@@ -164,7 +177,7 @@ pub fn rerank_engram(
         });
     }
 
-    let resp = client.decide(&req);
+    let resp = client.decide_with_failover(&req, &primary_model, DEFAULT_RERANK_FALLBACK_MODEL);
     if !resp.ok {
         return Ok(build_rerank_fallback(
             boot_json,

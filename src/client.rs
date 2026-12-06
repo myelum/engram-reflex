@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, Provider};
+use crate::param_profiles::derive_chat_completions_url;
 use crate::secret::{SecretString, load_api_key, redact_secrets};
 use crate::types::{DecisionRequest, DecisionResponse, Question, normalize_questions};
 use crate::wire::{
@@ -124,6 +125,11 @@ impl Client {
         &self.openrouter_url
     }
 
+    /// Return the derived OpenRouter `/api/v1/chat/completions` URL for ZDR extraction.
+    pub fn chat_completions_url(&self) -> String {
+        derive_chat_completions_url(&self.openrouter_url)
+    }
+
     /// Return the configured Gemini Decisions endpoint URL.
     pub fn gemini_url(&self) -> &str {
         &self.gemini_url
@@ -172,6 +178,69 @@ impl Client {
                 error_response(provider, model, elapsed_ms, redact_secrets(&err, &refs))
             }
         }
+    }
+
+    /// Evaluate a `DecisionRequest` with automatic failover from `primary_model` to
+    /// `fallback_model` on HTTP 429, 5xx, timeout, or transport errors.
+    ///
+    /// Honors zero-egress offline mode immediately without opening any socket.
+    pub fn decide_with_failover(
+        &self,
+        req: &DecisionRequest,
+        primary_model: &str,
+        fallback_model: &str,
+    ) -> DecisionResponse {
+        let mut primary_req = req.clone();
+        if primary_req.model.is_none() {
+            primary_req.model = Some(primary_model.to_owned());
+        }
+        let primary_resp = self.decide(&primary_req);
+        if primary_resp.ok || primary_resp.offline {
+            return primary_resp;
+        }
+        // Only fail over when the caller did not pin an explicit model override
+        // and the fallback slug differs from the attempted primary model.
+        if req.model.is_some()
+            || fallback_model.trim().is_empty()
+            || primary_resp.model == fallback_model
+            || !is_failover_eligible_error(primary_resp.error.as_deref())
+        {
+            return primary_resp;
+        }
+
+        let mut fallback_req = req.clone();
+        fallback_req.model = Some(fallback_model.to_owned());
+        let mut fallback_resp = self.decide(&fallback_req);
+        if fallback_resp.ok {
+            return fallback_resp;
+        }
+        if let Some(primary_err) = &primary_resp.error {
+            let fb_err = fallback_resp.error.as_deref().unwrap_or("unknown error");
+            fallback_resp.error = Some(format!("{primary_err}; fallback failed: {fb_err}"));
+        }
+        fallback_resp
+    }
+
+    /// Send a raw JSON body to OpenRouter `/api/v1/chat/completions`.
+    ///
+    /// Enforces zero-egress offline mode *before* reading API keys, DNS, or opening sockets.
+    pub(crate) fn post_openrouter_chat(
+        &self,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), String> {
+        if self.offline {
+            let reason = self
+                .offline_reason
+                .clone()
+                .unwrap_or_else(|| "offline mode enabled (zero-egress)".to_owned());
+            return Err(reason);
+        }
+        let api_key = self.resolve_api_key(Provider::OpenRouter)?;
+        let url = self.chat_completions_url();
+        let auth_val = format!("Bearer {}", api_key.expose());
+        self.post_json(&url, ("Authorization", &auth_val), body, timeout)
+            .map_err(|err| redact_secrets(&err, &[&api_key]))
     }
 
     fn execute(
@@ -285,6 +354,20 @@ impl Client {
             .map_err(format_transport_error)?;
         Ok((status, bytes))
     }
+}
+
+fn is_failover_eligible_error(err: Option<&str>) -> bool {
+    let Some(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("http 429")
+        || lower.contains("http 500")
+        || lower.contains("http 502")
+        || lower.contains("http 503")
+        || lower.contains("http 504")
+        || lower.contains("timed out")
+        || lower.contains("network error")
 }
 
 fn format_transport_error(err: ureq::Error) -> String {

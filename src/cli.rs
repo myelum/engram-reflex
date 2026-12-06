@@ -14,6 +14,10 @@ use engram_reflex::{
 };
 
 use crate::cli_io::{load_boot_packet, load_diff_input, read_text_arg};
+use crate::cli_v2::{
+    ExtractCmdArgs, RouteCmdArgs, extract_no_egress_sentinel, route_no_egress_sentinel,
+    run_extract, run_route,
+};
 
 /// Lean System-1 calibrated decision CLI (OpenRouter + Gemini Decisions API).
 #[derive(Debug, Parser)]
@@ -195,6 +199,12 @@ pub enum Commands {
         #[command(flatten)]
         route: RouteArgs,
     },
+
+    /// Extract strict JSON (failure.v1 or pr.v1) via OpenRouter ZDR or offline Rust fallback
+    Extract(ExtractCmdArgs),
+
+    /// Spawn-time playbook (0..2), MCP profile, and tier router clamped by roles.json
+    Route(RouteCmdArgs),
 }
 
 /// Run the parsed CLI against an optional pre-constructed `Client`.
@@ -250,28 +260,22 @@ fn resolve_offline_reason(cli: &Cli, config_offline: bool) -> Option<String> {
 }
 
 fn detect_command_no_egress_sentinel(command: &Commands) -> Option<PathBuf> {
-    match command {
+    let hint = match command {
         Commands::RerankEngram {
-            root: Some(root_spec),
-            ..
-        } => {
-            if let Some(found) = find_no_egress_sentinel(&expand_tilde(root_spec)) {
-                return Some(found);
-            }
+            root: Some(spec), ..
         }
-        Commands::ReviewRisk {
-            repo: Some(repo_spec),
-            ..
-        } => {
-            if let Some(found) = find_no_egress_sentinel(&expand_tilde(repo_spec)) {
-                return Some(found);
-            }
-        }
-        _ => {}
-    }
-    std::env::current_dir()
-        .ok()
-        .and_then(|cwd| find_no_egress_sentinel(&cwd))
+        | Commands::ReviewRisk {
+            repo: Some(spec), ..
+        } => find_no_egress_sentinel(&expand_tilde(spec)),
+        Commands::Extract(args) => extract_no_egress_sentinel(args),
+        Commands::Route(args) => route_no_egress_sentinel(args),
+        _ => None,
+    };
+    hint.or_else(|| {
+        std::env::current_dir()
+            .ok()
+            .and_then(|cwd| find_no_egress_sentinel(&cwd))
+    })
 }
 
 fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
@@ -349,6 +353,8 @@ fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
             let opts = route.to_workflow_options(false);
             to_json_value(check_ui(client, image, checks_ref, &opts)?)
         }
+        Commands::Extract(args) => run_extract(args, client),
+        Commands::Route(args) => run_route(args, client),
     }
 }
 

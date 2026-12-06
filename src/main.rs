@@ -3,6 +3,7 @@
 
 mod cli;
 mod cli_io;
+mod cli_v2;
 
 use std::process::ExitCode;
 
@@ -11,7 +12,10 @@ use serde_json::json;
 
 fn main() -> ExitCode {
     let parsed = cli::Cli::parse();
-    let fail_closed_stderr_only = matches!(parsed.command, cli::Commands::RerankEngram { .. });
+    let fail_closed_stderr_only = matches!(
+        parsed.command,
+        cli::Commands::RerankEngram { .. } | cli::Commands::Extract(_)
+    );
     match cli::execute_cli(&parsed, None) {
         Ok((payload, code)) => {
             println!("{}", cli_io::format_json(&payload, parsed.compact));
