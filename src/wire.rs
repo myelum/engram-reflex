@@ -60,25 +60,22 @@ pub(crate) fn build_input_content(req: &DecisionRequest) -> Result<WireInput, St
     Ok(WireInput::Blocks(blocks))
 }
 
-/// Format a strictly generic, fixed-format diagnostic for an upstream non-2xx HTTP status.
+/// Format a strictly static, allowlisted diagnostic category for an upstream non-2xx HTTP status.
 ///
-/// Never includes raw, truncated, or JSON-decoded provider response body text so
-/// full, partial, or multiply-encoded credential echoes can never leak (P1-2).
+/// Never includes provider response body text or interpolated numeric status codes so no
+/// upstream-controlled bytes or numbers leak into fallback diagnostics (P1-2 / P2-1).
+/// Numeric `status: u16` remains internal for retry/backoff decisions.
 pub(crate) fn format_http_error_diagnostic(status: u16) -> String {
     let category = match status {
-        300..=399 => "unexpected redirect",
-        400 => "bad request",
-        401 => "unauthorized",
-        403 => "forbidden",
-        404 => "not found",
-        408 => "request timeout",
-        422 => "unprocessable entity",
-        429 => "rate limited",
-        402 | 405..=407 | 409..=421 | 423..=428 | 430..=499 => "client error",
-        500..=599 => "server error",
-        _ => "upstream error",
+        300..=399 => "provider returned unexpected redirect",
+        401 | 403 => "provider rejected credentials",
+        408 => "provider request timed out",
+        429 => "provider rate-limited",
+        400 | 402 | 404..=407 | 409..=428 | 430..=499 => "provider request rejected",
+        500..=599 => "provider server error",
+        _ => "provider returned error",
     };
-    format!("provider returned HTTP {status} ({category})")
+    category.to_owned()
 }
 
 pub(crate) fn parse_success(

@@ -184,13 +184,14 @@ fn scan_rust_hunk(hunk_post_lines: &[(bool, &str)], starts_at_line_one: bool) ->
     };
     for init in candidates {
         let mut lexer = RustDiffLexer::with_initial(init);
+        let mut found = false;
         for &(is_added, line) in hunk_post_lines {
             if lexer.lex_line_with_flag(line, is_added) {
-                return true;
+                found = true;
             }
-            if lexer.is_invalid() {
-                break;
-            }
+        }
+        if found && !lexer.ended_in_closer_like_string() {
+            return true;
         }
     }
     false

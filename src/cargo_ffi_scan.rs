@@ -6,9 +6,14 @@
 
 use crate::toml_scan::{
     decode_toml_multiline_basic, find_closing_triple_quote, for_each_toml_array_string,
-    for_each_toml_inline_entry, is_triple_quote, is_valid_toml_continuation, parse_toml_assignment,
-    parse_toml_string_at, parse_toml_table_header, preceded_by_value_introducer, skip_toml_quoted,
+    for_each_toml_inline_entry_from, is_triple_quote, is_valid_toml_continuation,
+    parse_toml_assignment, parse_toml_string_at, parse_toml_table_header,
+    pending_multiline_target_key, preceded_by_value_introducer, skip_toml_quoted,
 };
+
+/// Upper bound on buffered bytes for a single pending multiline `package`/`name` value;
+/// exceeding this cap on an added line fails closed (`uses_unsafe_ffi = true`, P1-4).
+const MAX_PENDING_VALUE_BYTES: usize = 4096;
 
 const FFI_CRATES: [&str; 14] = [
     "windows-sys",
@@ -25,6 +30,10 @@ const FFI_CRATES: [&str; 14] = [
     "jni",
     "napi",
     "libffi",
+];
+
+const NON_DEP_SECTIONS: [&str; 10] = [
+    "package", "lib", "bin", "example", "test", "bench", "features", "profile", "lints", "badges",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,7 +53,31 @@ enum CargoSection {
 struct PendingMultilineValue {
     basic: bool,
     from_added: bool,
+    overflowed: bool,
     buf: String,
+}
+
+impl PendingMultilineValue {
+    fn push_part(&mut self, part: &str, separate: bool) {
+        if self.overflowed {
+            return;
+        }
+        let extra = usize::from(separate && !self.buf.is_empty() && !part.is_empty());
+        if self
+            .buf
+            .len()
+            .saturating_add(extra)
+            .saturating_add(part.len())
+            > MAX_PENDING_VALUE_BYTES
+        {
+            self.overflowed = true;
+            return;
+        }
+        if extra == 1 {
+            self.buf.push('\n');
+        }
+        self.buf.push_str(part);
+    }
 }
 
 /// Stateful cross-line TOML scanner for `Cargo.toml` snippets and diff hunks.
@@ -76,14 +109,14 @@ impl CargoTomlScanner {
     fn scan_line_with_mode(&mut self, line: &str, record_ffi: bool, is_lock: bool) -> bool {
         let code = match self.str_state {
             TomlStrState::MultilineBasic => {
-                match self.advance_multiline(line, b'"', true, record_ffi) {
+                match self.advance_multiline(line, b'"', true, record_ffi, is_lock) {
                     (true, _) => return true,
                     (false, Some(rem)) => rem,
                     (false, None) => return false,
                 }
             }
             TomlStrState::MultilineLiteral => {
-                match self.advance_multiline(line, b'\'', false, record_ffi) {
+                match self.advance_multiline(line, b'\'', false, record_ffi, is_lock) {
                     (true, _) => return true,
                     (false, Some(rem)) => rem,
                     (false, None) => return false,
@@ -91,8 +124,10 @@ impl CargoTomlScanner {
             }
             TomlStrState::None => {
                 let (slice, opened_tail) = self.scan_code_line_state(line);
-                if let Some((basic, tail)) = opened_tail {
-                    self.maybe_start_pending_multiline(slice, basic, tail, record_ffi, is_lock);
+                if let Some((basic, tail)) = opened_tail
+                    && self.maybe_start_pending_multiline(slice, basic, tail, record_ffi, is_lock)
+                {
+                    return true;
                 }
                 slice
             }
@@ -123,6 +158,13 @@ impl CargoTomlScanner {
                 && self.section != CargoSection::NonDependencies
                 && check_cargo_toml_assignment(&lhs, rhs);
         }
+        if record_ffi
+            && self.section != CargoSection::NonDependencies
+            && clean.starts_with([',', ']'])
+            && inline_entries_contain_ffi_dep(clean, 0, false, 0)
+        {
+            return true;
+        }
         if !is_valid_toml_continuation(clean) {
             self.invalid = true;
         }
@@ -136,32 +178,31 @@ impl CargoTomlScanner {
         tail: &str,
         record_ffi: bool,
         is_lock: bool,
-    ) {
-        let Some((lhs, rhs)) = parse_toml_assignment(prefix.trim()) else {
-            return;
+    ) -> bool {
+        let Some(key) = pending_multiline_target_key(prefix) else {
+            return false;
         };
-        if !rhs.is_empty() {
-            return;
-        }
         let capture = if is_lock {
-            lhs.len() == 1 && lhs[0].eq_ignore_ascii_case("name")
+            key.len() == 1 && key[0].eq_ignore_ascii_case("name")
         } else {
             self.section != CargoSection::NonDependencies
-                && lhs
+                && key
                     .last()
                     .is_some_and(|s| s.eq_ignore_ascii_case("package"))
         };
-        if capture {
-            let mut buf = String::new();
-            if tail.len() <= 128 {
-                buf.push_str(tail);
-            }
-            self.pending_value = Some(PendingMultilineValue {
-                basic,
-                from_added: record_ffi,
-                buf,
-            });
+        if !capture {
+            return false;
         }
+        let mut pending = PendingMultilineValue {
+            basic,
+            from_added: record_ffi,
+            overflowed: false,
+            buf: String::new(),
+        };
+        pending.push_part(tail, false);
+        let fail_closed = pending.from_added && pending.overflowed;
+        self.pending_value = Some(pending);
+        fail_closed
     }
 
     fn advance_multiline<'a>(
@@ -170,6 +211,7 @@ impl CargoTomlScanner {
         quote: u8,
         allow_escapes: bool,
         record_ffi: bool,
+        is_lock: bool,
     ) -> (bool, Option<&'a str>) {
         let b = line.as_bytes();
         let mut i = 0;
@@ -184,24 +226,28 @@ impl CargoTomlScanner {
                     i += 1;
                 }
                 self.str_state = TomlStrState::None;
-                let matched_pending =
-                    self.finish_pending_multiline(&line[..close_start], record_ffi);
-                let (rest, _) = self.scan_code_line_state(&line[i..]);
+                let mut matched = self.finish_pending_multiline(&line[..close_start], record_ffi);
+                let (rest, opened_tail) = self.scan_code_line_state(&line[i..]);
+                if let Some((next_basic, next_tail)) = opened_tail
+                    && self.maybe_start_pending_multiline(
+                        rest, next_basic, next_tail, record_ffi, is_lock,
+                    )
+                {
+                    matched = true;
+                }
                 let trimmed = rest.trim();
                 if !trimmed.is_empty() && !matches!(trimmed.as_bytes()[0], b',' | b'}' | b']') {
                     self.invalid = true;
                 }
-                return (matched_pending, Some(rest));
+                return (matched, Some(rest));
             }
             i += 1;
         }
         if let Some(pending) = &mut self.pending_value {
             pending.from_added |= record_ffi;
-            if pending.buf.len() + line.len() < 128 {
-                if !pending.buf.is_empty() {
-                    pending.buf.push('\n');
-                }
-                pending.buf.push_str(line);
+            pending.push_part(line, true);
+            if pending.from_added && pending.overflowed {
+                return (true, None);
             }
         }
         (false, None)
@@ -215,11 +261,9 @@ impl CargoTomlScanner {
         if !pending.from_added {
             return false;
         }
-        if pending.buf.len() + tail.len() < 128 {
-            if !pending.buf.is_empty() && !tail.is_empty() {
-                pending.buf.push('\n');
-            }
-            pending.buf.push_str(tail);
+        pending.push_part(tail, true);
+        if pending.overflowed {
+            return true;
         }
         let decoded = if pending.basic {
             decode_toml_multiline_basic(&pending.buf).unwrap_or(pending.buf)
@@ -287,11 +331,11 @@ fn scan_hunk_with_mode(
     if !hunk_post_lines.iter().any(|(added, _)| *added) {
         return false;
     }
-    let (found, invalid) = run_hunk_scan(hunk_post_lines, TomlStrState::None, is_lock);
+    let (found, _) = run_hunk_scan(hunk_post_lines, TomlStrState::None, is_lock);
     if found {
         return true;
     }
-    if starts_at_line_one || !invalid {
+    if starts_at_line_one {
         return false;
     }
     for (delim, init) in [
@@ -370,21 +414,10 @@ fn classify_cargo_table_header(segments: &[String]) -> (CargoSection, bool) {
         let ffi = segments.get(2).is_some_and(|s| is_ffi_crate_name(s));
         return (CargoSection::Dependencies, ffi);
     }
-    if segments.first().is_some_and(|s| {
-        matches!(
-            s.to_ascii_lowercase().as_str(),
-            "package"
-                | "lib"
-                | "bin"
-                | "example"
-                | "test"
-                | "bench"
-                | "features"
-                | "profile"
-                | "lints"
-                | "badges"
-        )
-    }) {
+    if segments
+        .first()
+        .is_some_and(|s| NON_DEP_SECTIONS.contains(&s.to_ascii_lowercase().as_str()))
+    {
         return (CargoSection::NonDependencies, false);
     }
     (CargoSection::Unknown, false)
@@ -413,16 +446,21 @@ fn check_cargo_toml_assignment(lhs: &[String], rhs: &str) -> bool {
     }
     if rhs.starts_with('{') {
         let in_dep_map = lhs.last().is_some_and(|s| is_dep_section_name(s));
-        return inline_table_contains_ffi_dep(rhs, in_dep_map, 0);
+        return inline_entries_contain_ffi_dep(rhs, 1, in_dep_map, 0);
     }
     false
 }
 
-fn inline_table_contains_ffi_dep(table: &str, in_dep_map: bool, depth: usize) -> bool {
+fn inline_entries_contain_ffi_dep(
+    slice: &str,
+    start: usize,
+    in_dep_map: bool,
+    depth: usize,
+) -> bool {
     if depth >= 4 {
         return false;
     }
-    for_each_toml_inline_entry(table, |key, val_slice| {
+    for_each_toml_inline_entry_from(slice, start, |key, val_slice| {
         if in_dep_map && key.first().is_some_and(|s| is_ffi_crate_name(s)) {
             return true;
         }
@@ -435,7 +473,7 @@ fn inline_table_contains_ffi_dep(table: &str, in_dep_map: bool, depth: usize) ->
         }
         if val_slice.starts_with('{') {
             let nested_dep_map = key.last().is_some_and(|s| is_dep_section_name(s));
-            return inline_table_contains_ffi_dep(val_slice, nested_dep_map, depth + 1);
+            return inline_entries_contain_ffi_dep(val_slice, 1, nested_dep_map, depth + 1);
         }
         false
     })

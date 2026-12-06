@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::egress::check_no_egress_sentinel;
 use crate::route::{PlaybookSpec, RouteOptions};
+use crate::route_types::CatalogProvenance;
 pub use crate::route_types::{RoleEntry, RolePoolEntry, RolesCatalog};
 use crate::secret::{expand_tilde, expand_tilde_path};
 
@@ -183,6 +184,7 @@ fn parse_roles_file(path: &Path, offline: Option<String>) -> Result<RolesCatalog
     catalog.absent = false;
     catalog.validate()?;
     catalog.no_egress_reason = offline.or(catalog.no_egress_reason);
+    catalog.provenance = CatalogProvenance::Verified;
     Ok(catalog)
 }
 
@@ -321,6 +323,7 @@ pub fn builtin_playbooks() -> Vec<PlaybookSpec> {
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
             globs: Vec::new(),
             no_egress_reason: None,
+            provenance: CatalogProvenance::Verified,
         })
         .collect()
 }
@@ -370,14 +373,20 @@ fn load_playbooks_from_manifest(path: &Path) -> Result<Vec<PlaybookSpec>, String
         let globs = parse_string_list(obj.get("globs"));
         let no_egress_reason = obj
             .get("no_egress_reason")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("manifest marked no_egress_reason")
+                    .to_owned()
+            });
         out.push(PlaybookSpec {
             id: id.to_owned(),
             description,
             tags,
             globs,
             no_egress_reason,
+            provenance: CatalogProvenance::Verified,
         });
     }
     if out.is_empty() {
@@ -433,6 +442,7 @@ fn load_playbooks_from_dir_checked(dir: &Path) -> Result<LoadedPlaybooks, String
             tags,
             globs: Vec::new(),
             no_egress_reason: None,
+            provenance: CatalogProvenance::Verified,
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));

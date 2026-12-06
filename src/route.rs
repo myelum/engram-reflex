@@ -77,7 +77,7 @@ pub fn route_atom(
         load_playbooks_checked(opts.manifest_path.as_deref(), opts.playbooks_dir.as_deref())?;
     let roles = load_roles_checked(opts.roles_path.as_deref())?;
     let mut effective_opts = opts.clone();
-    if loaded_pb.offline_reason.is_some() || roles.no_egress_reason.is_some() {
+    if loaded_pb.offline_reason.is_some() || !roles.is_egress_allowed() {
         effective_opts.offline = true;
     }
     route_with_catalogs(
@@ -106,8 +106,8 @@ pub fn route_with_catalogs(
         .unwrap_or(MAX_SELECTED_PLAYBOOKS)
         .min(MAX_SELECTED_PLAYBOOKS);
     let min_score = opts.min_score.unwrap_or(DEFAULT_ROUTE_MIN_SCORE);
-    let catalog_offline = playbooks.iter().any(|pb| pb.no_egress_reason.is_some())
-        || roles.no_egress_reason.is_some();
+    let catalog_offline =
+        playbooks.iter().any(|pb| !pb.is_egress_allowed()) || !roles.is_egress_allowed();
     let is_offline = client.is_offline()
         || opts.offline
         || catalog_offline

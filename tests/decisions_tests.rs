@@ -508,7 +508,11 @@ fn secret_redaction_in_http_error_responses() {
 
     assert!(!res.ok);
     let err = res.error.as_deref().unwrap_or("");
-    assert!(err.contains("HTTP 401"), "expected status code: {err}");
+    assert_eq!(err, "provider rejected credentials");
+    assert!(
+        !err.contains("401"),
+        "status code must not be interpolated: {err}"
+    );
     assert!(!err.contains(secret));
     assert!(!err.contains(&secret[..8]));
     assert!(!err.contains(&secret[secret.len() - 8..]));

@@ -147,21 +147,21 @@ fn decode_unicode_escape(
     u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
 }
 
-pub(crate) fn for_each_toml_inline_entry<'a, F>(table: &'a str, mut visit: F) -> bool
+pub(crate) fn for_each_toml_inline_entry_from<'a, F>(
+    table: &'a str,
+    mut i: usize,
+    mut visit: F,
+) -> bool
 where
     F: FnMut(&[String], &'a str) -> bool,
 {
-    if !table.starts_with('{') {
-        return false;
-    }
     let b = table.as_bytes();
-    let mut i = 1;
     while i < b.len() {
         i = skip_ws(b, i);
         if i >= b.len() || b[i] == b'}' {
             break;
         }
-        if b[i] == b',' {
+        if matches!(b[i], b',' | b']') {
             i += 1;
             continue;
         }
@@ -182,6 +182,66 @@ where
         i = skip_toml_inline_value(b, i);
     }
     false
+}
+
+/// Determine the TOML dotted key whose multiline value starts immediately after `prefix`
+/// (supports top-level `key =`, inline tables `a = { ..., key =`, and trailing `, key =`).
+pub(crate) fn pending_multiline_target_key(prefix: &str) -> Option<Vec<String>> {
+    let trimmed = prefix.trim();
+    if let Some((lhs, rhs)) = parse_toml_assignment(trimmed) {
+        if rhs.is_empty() {
+            return Some(lhs);
+        }
+        return rhs
+            .starts_with('{')
+            .then(|| pending_inline_table_key(rhs))
+            .flatten();
+    }
+    trimmed
+        .starts_with([',', ']'])
+        .then(|| pending_inline_entries_key(trimmed, 0))
+        .flatten()
+}
+
+/// If `table` is an incomplete inline-table prefix ending immediately after `key =`,
+/// return the dotted key segments of that final incomplete entry (including nested `{`).
+fn pending_inline_table_key(table: &str) -> Option<Vec<String>> {
+    table
+        .starts_with('{')
+        .then(|| pending_inline_entries_key(table, 1))
+        .flatten()
+}
+
+/// Parse comma-separated inline-table entries starting at `i` (e.g. after `{` or after a
+/// closing multiline string `, key =`), returning the trailing incomplete key if present.
+fn pending_inline_entries_key(s: &str, mut i: usize) -> Option<Vec<String>> {
+    let b = s.as_bytes();
+    while i < b.len() {
+        i = skip_ws(b, i);
+        if i >= b.len() || b[i] == b'}' {
+            return None;
+        }
+        if matches!(b[i], b',' | b']') {
+            i += 1;
+            continue;
+        }
+        let (key, next) = parse_toml_dotted_key(s, i)?;
+        i = skip_ws(b, next);
+        if i >= b.len() || b[i] != b'=' {
+            return None;
+        }
+        i = skip_ws(b, i + 1);
+        if i >= b.len() {
+            return Some(key);
+        }
+        if b[i] == b'{'
+            && let Some(nested) = pending_inline_table_key(&s[i..])
+        {
+            return Some(nested);
+        }
+        i = skip_toml_inline_value(b, i);
+    }
+    None
 }
 
 pub(crate) fn for_each_toml_array_string<F>(array: &str, mut visit: F) -> bool

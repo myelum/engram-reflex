@@ -267,23 +267,30 @@ impl Drop for ZeroSocketProbe {
 }
 
 fn sample_roles_catalog() -> RolesCatalog {
-    serde_json::from_value(json!({
-        "roles": {
-            "scout": { "edits": false, "pool": [{ "effort": "medium" }], "efforts": ["medium", "high"] },
-            "researcher": { "edits": false, "pool": [{ "effort": "low" }], "efforts": ["low", "medium"] },
-            "architect": { "edits": true, "pool": [{ "effort": "high" }], "efforts": ["medium", "high"] },
-            "api-builder": { "edits": true, "pool": [{ "effort": "medium" }], "efforts": ["medium", "high", "xhigh"] },
-            "reviewer": { "edits": false, "pool": [{ "effort": "medium" }], "efforts": ["medium", "high", "xhigh"] },
-            "tester": { "edits": false, "pool": [{ "effort": "low" }], "efforts": ["low", "medium", "high", "xhigh"] }
-        },
-        "aliases": {
-            "patcher": "api-builder",
-            "reviewer-cross": "reviewer",
-            "reviewer-senior": "reviewer",
-            "improver": "architect"
-        }
-    }))
-    .expect("sample roles")
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("roles.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string(&json!({
+            "roles": {
+                "scout": { "edits": false, "pool": [{ "effort": "medium" }], "efforts": ["medium", "high"] },
+                "researcher": { "edits": false, "pool": [{ "effort": "low" }], "efforts": ["low", "medium"] },
+                "architect": { "edits": true, "pool": [{ "effort": "high" }], "efforts": ["medium", "high"] },
+                "api-builder": { "edits": true, "pool": [{ "effort": "medium" }], "efforts": ["medium", "high", "xhigh"] },
+                "reviewer": { "edits": false, "pool": [{ "effort": "medium" }], "efforts": ["medium", "high", "xhigh"] },
+                "tester": { "edits": false, "pool": [{ "effort": "low" }], "efforts": ["low", "medium", "high", "xhigh"] }
+            },
+            "aliases": {
+                "patcher": "api-builder",
+                "reviewer-cross": "reviewer",
+                "reviewer-senior": "reviewer",
+                "improver": "architect"
+            }
+        }))
+        .expect("serialize sample roles"),
+    )
+    .expect("write sample roles");
+    engram_reflex::load_roles_catalog(Some(&path)).expect("load verified sample roles")
 }
 
 fn sample_boot_packet() -> Value {

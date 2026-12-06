@@ -56,6 +56,17 @@ impl FromStr for Tier {
     }
 }
 
+/// Non-serialized trust boundary for preloaded catalogs passed to `route_with_catalogs`.
+///
+/// Any `PlaybookSpec` or `RolesCatalog` produced by `serde::Deserialize` defaults to `Untrusted`,
+/// so altered, stripped, or legacy serialized catalogs always fail closed to offline execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CatalogProvenance {
+    #[default]
+    Untrusted,
+    Verified,
+}
+
 /// Candidate playbook descriptor loaded from `route-manifest.json`, directory, or built-ins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaybookSpec {
@@ -67,7 +78,22 @@ pub struct PlaybookSpec {
     pub globs: Vec<String>,
     /// Preserved zero-egress sentinel reason discovered when loading this catalog (P1-1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub no_egress_reason: Option<String>,
+    pub(crate) no_egress_reason: Option<String>,
+    /// Unforgeable provenance marker; `Deserialize` always resets to `Untrusted`.
+    #[serde(skip)]
+    pub(crate) provenance: CatalogProvenance,
+}
+
+impl PlaybookSpec {
+    /// Return any `.engram/no-egress` sentinel reason recorded when loading this playbook.
+    pub fn no_egress_reason(&self) -> Option<&str> {
+        self.no_egress_reason.as_deref()
+    }
+
+    /// Return `true` only when constructed by a verified crate loader with no egress block.
+    pub fn is_egress_allowed(&self) -> bool {
+        self.provenance == CatalogProvenance::Verified && self.no_egress_reason.is_none()
+    }
 }
 
 /// Per-playbook relevance score (`0.0..=3.0`) emitted for observability.
@@ -124,10 +150,6 @@ pub struct RouteResult {
     pub error: Option<String>,
 }
 
-const fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 /// Parsed `roles.json` configuration for fail-closed upward floor clamping.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RolesCatalog {
@@ -135,12 +157,15 @@ pub struct RolesCatalog {
     pub roles: BTreeMap<String, RoleEntry>,
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
-    /// Distinguishes an absent default roles file from a loaded catalog.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub absent: bool,
+    /// Distinguishes an absent default roles file from a loaded catalog; never deserialized.
+    #[serde(skip)]
+    pub(crate) absent: bool,
     /// Preserved zero-egress sentinel reason discovered when loading this catalog (P1-1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub no_egress_reason: Option<String>,
+    pub(crate) no_egress_reason: Option<String>,
+    /// Unforgeable provenance marker; `Deserialize` always resets to `Untrusted`.
+    #[serde(skip)]
+    pub(crate) provenance: CatalogProvenance,
 }
 
 impl RolesCatalog {
@@ -151,6 +176,7 @@ impl RolesCatalog {
             aliases: BTreeMap::new(),
             absent: true,
             no_egress_reason: None,
+            provenance: CatalogProvenance::Verified,
         }
     }
 
@@ -159,10 +185,33 @@ impl RolesCatalog {
         !self.absent
     }
 
+    /// Return `true` when this catalog represents an absent default `roles.json`.
+    pub const fn is_absent(&self) -> bool {
+        self.absent
+    }
+
+    /// Return any `.engram/no-egress` sentinel reason recorded when loading this catalog.
+    pub fn no_egress_reason(&self) -> Option<&str> {
+        self.no_egress_reason.as_deref()
+    }
+
+    /// Return `true` only when constructed by a verified crate loader with no egress block.
+    pub fn is_egress_allowed(&self) -> bool {
+        self.provenance == CatalogProvenance::Verified && self.no_egress_reason.is_none()
+    }
+
     /// Strictly validate that `roles.json` is non-empty, all pool/effort tiers are valid,
     /// and every alias resolves to a defined role.
     pub fn validate(&self) -> Result<(), String> {
         if self.absent {
+            if !self.roles.is_empty() || !self.aliases.is_empty() {
+                return Err(
+                    "invalid roles.json: absent catalog cannot contain roles or aliases".to_owned(),
+                );
+            }
+            if self.provenance != CatalogProvenance::Verified {
+                return Err("invalid roles.json: untrusted absent catalog marker".to_owned());
+            }
             return Ok(());
         }
         if self.roles.is_empty() {

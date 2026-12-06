@@ -205,24 +205,31 @@ fn read_http_req(stream: &mut std::net::TcpStream) -> (String, String) {
 }
 
 fn sample_roles() -> RolesCatalog {
-    serde_json::from_value(json!({
-        "roles": {
-            "scout": { "edits": false, "pool": [{ "effort": "medium" }], "efforts": ["medium", "high"] },
-            "researcher": { "edits": false, "pool": [{ "effort": "low" }], "efforts": ["low", "medium"] },
-            "architect": { "edits": true, "pool": [{ "effort": "high" }], "efforts": ["medium", "high"] },
-            "reviewer": {
-                "edits": false,
-                "pool": [
-                    { "effort": "medium" },
-                    { "effort": "high", "when": "cross" },
-                    { "effort": "xhigh", "when": "plan" }
-                ],
-                "efforts": ["medium", "high", "xhigh"]
-            }
-        },
-        "aliases": { "reviewer-cross": "reviewer" }
-    }))
-    .expect("roles")
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("roles.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string(&json!({
+            "roles": {
+                "scout": { "edits": false, "pool": [{ "effort": "medium" }], "efforts": ["medium", "high"] },
+                "researcher": { "edits": false, "pool": [{ "effort": "low" }], "efforts": ["low", "medium"] },
+                "architect": { "edits": true, "pool": [{ "effort": "high" }], "efforts": ["medium", "high"] },
+                "reviewer": {
+                    "edits": false,
+                    "pool": [
+                        { "effort": "medium" },
+                        { "effort": "high", "when": "cross" },
+                        { "effort": "xhigh", "when": "plan" }
+                    ],
+                    "efforts": ["medium", "high", "xhigh"]
+                }
+            },
+            "aliases": { "reviewer-cross": "reviewer" }
+        }))
+        .expect("serialize sample roles"),
+    )
+    .expect("write sample roles");
+    load_roles_catalog(Some(&path)).expect("load verified roles")
 }
 
 // ---------- P1-1: Sentinel coverage on ALL input paths, nonexistent targets, symlinks ----------
@@ -443,7 +450,8 @@ fn p1_3_extract_redacts_api_key_echoed_in_direct_and_failover_http_errors() {
     )
     .expect("fallback on 401");
     let e1 = r1.error.as_deref().unwrap_or("");
-    assert!(e1.contains("HTTP 401"), "expected HTTP 401: {e1}");
+    assert_eq!(e1, "provider rejected credentials");
+    assert!(!e1.contains("401"), "numeric status must not leak: {e1}");
     assert!(!e1.contains(secret), "secret leaked in direct error: {e1}");
     assert!(!e1.contains("bad Bearer"), "provider body echoed: {e1}");
 
@@ -477,7 +485,11 @@ fn p1_3_extract_redacts_api_key_echoed_in_direct_and_failover_http_errors() {
     .expect("failover 200");
     assert!(r2.fallback_used);
     let e2 = r2.error.as_deref().unwrap_or("");
-    assert!(e2.contains("HTTP 429"), "expected HTTP 429: {e2}");
+    assert!(
+        e2.contains("provider rate-limited"),
+        "expected static rate-limit category: {e2}"
+    );
+    assert!(!e2.contains("429"), "numeric status must not leak: {e2}");
     assert!(
         !e2.contains(secret),
         "secret leaked in failover error: {e2}"
@@ -1083,7 +1095,14 @@ fn r2_p1_2_http_redirects_disabled_for_openrouter_and_gemini() {
         ..DecisionRequest::default()
     });
     assert!(!or_resp.ok);
-    assert!(or_resp.error.as_deref().unwrap_or("").contains("HTTP 302"));
+    assert_eq!(
+        or_resp.error.as_deref(),
+        Some("provider returned unexpected redirect")
+    );
+    assert!(
+        !or_resp.error.as_deref().unwrap_or("").contains("302"),
+        "redirect diagnostic must not interpolate status code"
+    );
 
     let gem_resp = client.decide(&DecisionRequest {
         text: "hello".to_owned(),
@@ -1092,7 +1111,10 @@ fn r2_p1_2_http_redirects_disabled_for_openrouter_and_gemini() {
         ..DecisionRequest::default()
     });
     assert!(!gem_resp.ok);
-    assert!(gem_resp.error.as_deref().unwrap_or("").contains("HTTP 302"));
+    assert_eq!(
+        gem_resp.error.as_deref(),
+        Some("provider returned unexpected redirect")
+    );
 
     let _ = redirect_handle.join();
     assert_eq!(
@@ -1126,7 +1148,8 @@ fn r2_p1_3_json_escaped_api_key_in_chat_error_is_redacted_direct_and_failover() 
     )
     .expect("fallback on 401");
     let e1 = r1.error.as_deref().unwrap_or("");
-    assert!(e1.contains("HTTP 401"), "expected HTTP 401: {e1}");
+    assert_eq!(e1, "provider rejected credentials");
+    assert!(!e1.contains("401"), "numeric status must not leak: {e1}");
     assert!(!e1.contains(secret), "escaped secret leaked in 401: {e1}");
     assert!(!e1.contains("invalid bearer"), "provider body echoed: {e1}");
 
@@ -1159,7 +1182,11 @@ fn r2_p1_3_json_escaped_api_key_in_chat_error_is_redacted_direct_and_failover() 
     )
     .expect("failover 200");
     let e2 = r2.error.as_deref().unwrap_or("");
-    assert!(e2.contains("HTTP 429"), "expected HTTP 429: {e2}");
+    assert!(
+        e2.contains("provider rate-limited"),
+        "expected static rate-limit category: {e2}"
+    );
+    assert!(!e2.contains("429"), "numeric status must not leak: {e2}");
     assert!(!e2.contains(secret), "escaped secret leaked in 429: {e2}");
     assert!(!e2.contains("429 for"), "provider body echoed: {e2}");
 }
@@ -1834,7 +1861,8 @@ fn r4_p1_2_encoded_and_boundary_straddling_credentials_never_leak() {
     )
     .expect("chat fallback");
     let chat_unrec_err = chat_unrec.error.unwrap_or_default();
-    assert!(chat_unrec_err.contains("HTTP 401"));
+    assert_eq!(chat_unrec_err, "provider rejected credentials");
+    assert!(!chat_unrec_err.contains("401"));
     assert!(!chat_unrec_err.contains(secret_prefix));
     assert!(!chat_unrec_err.contains(secret_suffix));
     assert!(!chat_unrec_err.contains("\\u0073"));
@@ -1851,7 +1879,8 @@ fn r4_p1_2_encoded_and_boundary_straddling_credentials_never_leak() {
     };
     let dec_unrec = client.decide(&req);
     let dec_unrec_err = dec_unrec.error.unwrap_or_default();
-    assert!(dec_unrec_err.contains("HTTP 401"));
+    assert_eq!(dec_unrec_err, "provider rejected credentials");
+    assert!(!dec_unrec_err.contains("401"));
     assert!(!dec_unrec_err.contains(secret_prefix));
     assert!(!dec_unrec_err.contains(secret_suffix));
     assert!(!dec_unrec_err.contains("\\u0073"));
@@ -1864,14 +1893,16 @@ fn r4_p1_2_encoded_and_boundary_straddling_credentials_never_leak() {
     )
     .expect("chat straddle fallback");
     let chat_straddle_err = chat_straddle.error.unwrap_or_default();
-    assert!(chat_straddle_err.contains("HTTP 401"));
+    assert_eq!(chat_straddle_err, "provider rejected credentials");
+    assert!(!chat_straddle_err.contains("401"));
     assert!(!chat_straddle_err.contains(secret_prefix));
     assert!(!chat_straddle_err.contains(secret_suffix));
     assert!(!chat_straddle_err.contains("trailing-context"));
 
     let dec_straddle = client.decide(&req);
     let dec_straddle_err = dec_straddle.error.unwrap_or_default();
-    assert!(dec_straddle_err.contains("HTTP 401"));
+    assert_eq!(dec_straddle_err, "provider rejected credentials");
+    assert!(!dec_straddle_err.contains("401"));
     assert!(!dec_straddle_err.contains(secret_prefix));
     assert!(!dec_straddle_err.contains(secret_suffix));
     assert!(!dec_straddle_err.contains("trailing-context"));
@@ -1990,7 +2021,7 @@ fn r5_p1_1_public_catalog_loaders_propagate_no_egress_into_route_with_catalogs()
     // 1. Protected manifest via public `load_playbooks` -> default `RouteOptions` -> zero sockets
     let prot_pbs = load_playbooks(Some(&prot_manifest), None).expect("load protected manifest");
     assert!(
-        prot_pbs.iter().all(|p| p.no_egress_reason.is_some()),
+        prot_pbs.iter().all(|p| p.no_egress_reason().is_some()),
         "loaded playbooks must retain no-egress provenance"
     );
     let r1 = route_with_catalogs(
@@ -2007,7 +2038,7 @@ fn r5_p1_1_public_catalog_loaders_propagate_no_egress_into_route_with_catalogs()
 
     // 2. Protected roles via public `load_roles_catalog` -> default `RouteOptions` -> zero sockets
     let prot_roles = load_roles_catalog(Some(&prot_roles_path)).expect("load protected roles");
-    assert!(prot_roles.no_egress_reason.is_some());
+    assert!(prot_roles.no_egress_reason().is_some());
     let r2 = route_with_catalogs(
         &client,
         "Audit auth boundary",
@@ -2037,7 +2068,7 @@ fn r5_p1_1_public_catalog_loaders_propagate_no_egress_into_route_with_catalogs()
         symlink(&secret_md, open_pb_dir.join("secret-guide.md")).expect("symlink");
 
         let sym_pbs = load_playbooks(None, Some(&open_pb_dir)).expect("load symlinked dir");
-        assert!(sym_pbs.iter().all(|p| p.no_egress_reason.is_some()));
+        assert!(sym_pbs.iter().all(|p| p.no_egress_reason().is_some()));
         let r3 = route_with_catalogs(
             &client,
             "Audit auth boundary",
@@ -2068,7 +2099,7 @@ fn r5_p1_1_public_default_catalog_loaders_composed_with_route_with_catalogs_zero
             .with_api_key(Provider::OpenRouter, SecretString::new("or-r5-home-key"));
 
         let default_pbs = load_playbooks(None, None).expect("default playbooks");
-        assert!(default_pbs.iter().all(|p| p.no_egress_reason.is_some()));
+        assert!(default_pbs.iter().all(|p| p.no_egress_reason().is_some()));
         let r_pb = route_with_catalogs(
             &client,
             "Review auth boundary",
@@ -2082,7 +2113,7 @@ fn r5_p1_1_public_default_catalog_loaders_composed_with_route_with_catalogs_zero
         assert_eq!(r_pb.backend, RouteBackend::OfflineRust);
 
         let default_roles = load_roles_catalog(None).expect("default roles");
-        assert!(default_roles.no_egress_reason.is_some());
+        assert!(default_roles.no_egress_reason().is_some());
         let r_roles = route_with_catalogs(
             &client,
             "Review auth boundary",
@@ -2604,15 +2635,15 @@ fn r6_p1_1_playbooks_serde_roundtrip_preserves_no_egress_and_dials_zero_sockets(
         .with_api_key(Provider::OpenRouter, SecretString::new("or-key-123456"));
 
     let loaded_pbs = load_playbooks(None, Some(&prot_pb_dir)).expect("load protected playbooks");
-    assert!(loaded_pbs.iter().all(|pb| pb.no_egress_reason.is_some()));
+    assert!(loaded_pbs.iter().all(|pb| pb.no_egress_reason().is_some()));
     let pb_json = serde_json::to_string(&loaded_pbs).expect("serialize playbooks");
     let round_tripped_pbs: Vec<engram_reflex::PlaybookSpec> =
         serde_json::from_str(&pb_json).expect("deserialize playbooks");
     assert!(
         round_tripped_pbs
             .iter()
-            .all(|pb| pb.no_egress_reason.is_some()),
-        "serde round-trip MUST preserve no_egress_reason on PlaybookSpec"
+            .all(|pb| pb.no_egress_reason().is_some() && !pb.is_egress_allowed()),
+        "serde round-trip MUST preserve no_egress_reason and fail closed on PlaybookSpec"
     );
     let r_pb = route_with_catalogs(
         &live_client,
@@ -2670,13 +2701,14 @@ fn r6_p1_1_roles_serde_roundtrip_preserves_no_egress_and_dials_zero_sockets() {
         .with_api_key(Provider::OpenRouter, SecretString::new("or-key-123456"));
 
     let loaded_roles = load_roles_catalog(Some(&prot_roles_path)).expect("load protected roles");
-    assert!(loaded_roles.no_egress_reason.is_some());
+    assert!(loaded_roles.no_egress_reason().is_some());
     let roles_json = serde_json::to_string(&loaded_roles).expect("serialize roles");
     let round_tripped_roles: RolesCatalog =
         serde_json::from_str(&roles_json).expect("deserialize roles");
     assert!(
-        round_tripped_roles.no_egress_reason.is_some(),
-        "serde round-trip MUST preserve no_egress_reason on RolesCatalog"
+        round_tripped_roles.no_egress_reason().is_some()
+            && !round_tripped_roles.is_egress_allowed(),
+        "serde round-trip MUST preserve no_egress_reason and fail closed on RolesCatalog"
     );
     let r_roles = route_with_catalogs(
         &live_client,
@@ -2690,21 +2722,22 @@ fn r6_p1_1_roles_serde_roundtrip_preserves_no_egress_and_dials_zero_sockets() {
     assert!(r_roles.offline);
     assert_eq!(r_roles.backend, RouteBackend::OfflineRust);
 
-    let mut absent_protected = RolesCatalog::absent();
-    absent_protected.no_egress_reason = Some("protected-home".to_owned());
-    let absent_json = serde_json::to_string(&absent_protected).expect("serialize absent");
+    // Round-tripping an empty absent catalog MUST NOT forge `absent: true` via Deserialize.
+    let absent_json = serde_json::to_string(&RolesCatalog::absent()).expect("serialize absent");
     let absent_rt: RolesCatalog = serde_json::from_str(&absent_json).expect("deserialize absent");
-    assert!(absent_rt.absent && absent_rt.no_egress_reason.is_some());
-    let r_absent = route_with_catalogs(
-        &live_client,
-        "Check absent roles",
-        &builtin_playbooks(),
-        &absent_rt,
-        &RouteOptions::default(),
-        Instant::now(),
-    )
-    .expect("route absent protected roles offline");
-    assert!(r_absent.offline);
+    assert!(!absent_rt.is_absent() && !absent_rt.is_egress_allowed());
+    assert!(
+        route_with_catalogs(
+            &live_client,
+            "Check deserialized absent roles",
+            &builtin_playbooks(),
+            &absent_rt,
+            &RouteOptions::default(),
+            Instant::now(),
+        )
+        .is_err(),
+        "deserialized empty RolesCatalog MUST fail validation with zero sockets"
+    );
     assert_eq!(
         probe.hits(),
         0,
@@ -2714,13 +2747,19 @@ fn r6_p1_1_roles_serde_roundtrip_preserves_no_egress_and_dials_zero_sockets() {
 
 #[test]
 fn r6_p1_2_route_validation_diagnostics_never_echo_provider_numbers() {
-    let playbooks = vec![engram_reflex::PlaybookSpec {
-        id: "threat-model".to_owned(),
-        description: "Security review".to_owned(),
-        tags: vec!["security".to_owned()],
-        globs: Vec::new(),
-        no_egress_reason: None,
-    }];
+    let manifest_dir = TempDir::new().expect("tempdir");
+    let manifest_path = manifest_dir.path().join("manifest.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string(&json!([{
+            "id": "threat-model",
+            "description": "Security review",
+            "tags": ["security"]
+        }]))
+        .expect("manifest json"),
+    )
+    .expect("write manifest");
+    let playbooks = load_playbooks(Some(&manifest_path), None).expect("load verified playbooks");
     let mk_reply = |pb_ans: Value, risk_ans: Value| {
         json!({
             "model": DEFAULT_ROUTE_MODEL,
@@ -3126,4 +3165,366 @@ fn r6_p2_1_cargo_toml_multiline_strings_and_section_context() {
             .uses_unsafe_ffi,
         "real dependency added after closing a pre-hunk multiline string MUST be detected"
     );
+}
+
+// ---------- Terra R7 P1-1..P1-5 & P2-1 Regression Tests ----------
+
+#[test]
+fn r7_p1_1_untrusted_altered_legacy_and_forged_absent_catalogs_fail_closed() {
+    let probe = ZeroSocketProbe::start();
+    let live_client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(probe.url("/api/alpha/decisions"), probe.url("/gemini"))
+        .with_api_key(Provider::OpenRouter, SecretString::new("or-key-123456"));
+
+    // 1. Altered JSON where `no_egress_reason` was stripped from serialized PlaybookSpec
+    let stripped_pbs: Vec<engram_reflex::PlaybookSpec> = serde_json::from_value(json!([{
+        "id": "threat-model",
+        "description": "Protected description with no_egress_reason stripped",
+        "tags": ["security"]
+    }]))
+    .expect("deserialize stripped playbooks");
+    assert!(stripped_pbs.iter().all(|pb| !pb.is_egress_allowed()));
+    let r_stripped_pb = route_with_catalogs(
+        &live_client,
+        "Audit stripped playbooks",
+        &stripped_pbs,
+        &sample_roles(),
+        &RouteOptions::default(),
+        Instant::now(),
+    )
+    .expect("stripped playbooks MUST fail closed offline");
+    assert!(r_stripped_pb.offline);
+    assert_eq!(r_stripped_pb.backend, RouteBackend::OfflineRust);
+
+    // 2. Legacy serialized RolesCatalog JSON (never had `no_egress_reason`)
+    let legacy_roles: RolesCatalog = serde_json::from_value(json!({
+        "roles": {
+            "researcher": { "edits": false, "pool": [{ "effort": "low" }], "efforts": ["low"] }
+        },
+        "aliases": {}
+    }))
+    .expect("deserialize legacy roles");
+    assert!(!legacy_roles.is_egress_allowed());
+    let r_legacy_roles = route_with_catalogs(
+        &live_client,
+        "Route with legacy deserialized roles",
+        &builtin_playbooks(),
+        &legacy_roles,
+        &RouteOptions::default(),
+        Instant::now(),
+    )
+    .expect("legacy roles MUST fail closed offline");
+    assert!(r_legacy_roles.offline);
+    assert_eq!(r_legacy_roles.backend, RouteBackend::OfflineRust);
+
+    // 3. Forged `absent: true` with invalid role data MUST fail `validate()`
+    let forged_invalid_roles: RolesCatalog = serde_json::from_value(json!({
+        "absent": true,
+        "roles": {
+            "broken": { "edits": false, "pool": [], "efforts": ["bogus-tier"] }
+        },
+        "aliases": { "bad-alias": "nonexistent" }
+    }))
+    .expect("deserialize forged absent invalid roles");
+    assert!(!forged_invalid_roles.is_absent());
+    assert!(
+        forged_invalid_roles.validate().is_err(),
+        "forged `absent: true` MUST NOT bypass RolesCatalog::validate"
+    );
+    assert!(
+        route_with_catalogs(
+            &live_client,
+            "Route with forged invalid roles",
+            &builtin_playbooks(),
+            &forged_invalid_roles,
+            &RouteOptions::default(),
+            Instant::now(),
+        )
+        .is_err()
+    );
+
+    // 4. Forged `absent: true` with empty roles MUST also fail `validate()`
+    let forged_empty_absent: RolesCatalog =
+        serde_json::from_value(json!({ "absent": true })).expect("deserialize forged absent");
+    assert!(!forged_empty_absent.is_absent());
+    assert!(forged_empty_absent.validate().is_err());
+
+    assert_eq!(
+        probe.hits(),
+        0,
+        "all untrusted/altered/legacy/forged catalogs MUST emit zero sockets"
+    );
+}
+
+#[test]
+fn r7_p1_2_unchanged_extern_abi_retains_provenance_into_added_fn_and_block() {
+    let must_detect = [
+        // Exact Terra R7 repro: unchanged `extern "C"`, removed `fn old`, added `fn new`
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -10,3 +10,3 @@\n",
+            " extern \"C\"\n",
+            "-fn old() {}\n",
+            "+fn new() {}\n",
+        ),
+        // Unchanged `extern "C"` followed by comment and added `{ fn raw(); }` block
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -10,2 +10,5 @@\n",
+            " extern \"C\"\n",
+            " /* foreign block */\n",
+            "+{\n",
+            "+    fn raw();\n",
+            "+}\n",
+        ),
+        // Unchanged `extern r"system"` followed by added `fn`
+        concat!(
+            "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+            "--- a/src/ffi.rs\n",
+            "+++ b/src/ffi.rs\n",
+            "@@ -10,2 +10,3 @@\n",
+            " extern r\"system\"\n",
+            "+fn win_entry() {}\n",
+        ),
+    ];
+    for diff in must_detect {
+        assert!(
+            extract_pr_v1_offline(diff)
+                .expect("parse extern diff")
+                .uses_unsafe_ffi,
+            "unchanged extern ABI + added fn/block MUST be detected:\n{diff}"
+        );
+    }
+
+    let unchanged_extern = concat!(
+        "diff --git a/src/ffi.rs b/src/ffi.rs\n",
+        "--- a/src/ffi.rs\n",
+        "+++ b/src/ffi.rs\n",
+        "@@ -10,3 +10,4 @@\n",
+        " extern \"C\" fn old() {}\n",
+        "+let safe_local = 1;\n",
+    );
+    assert!(
+        !extract_pr_v1_offline(unchanged_extern)
+            .expect("parse unchanged extern")
+            .uses_unsafe_ffi,
+        "wholly unchanged `extern \"C\" fn` MUST NOT trigger"
+    );
+}
+
+#[test]
+fn r7_p1_3_prehunk_raw_and_normal_string_close_in_macro_token_tree() {
+    // 1. Exact Terra R7 repro: pre-hunk raw string closes on `"#` followed by `+unsafe {}`
+    let raw_close_macro = concat!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n",
+        "--- a/src/lib.rs\n",
+        "+++ b/src/lib.rs\n",
+        "@@ -10,2 +10,3 @@\n",
+        " \"#\n",
+        "+unsafe {}\n",
+    );
+    assert!(
+        extract_pr_v1_offline(raw_close_macro)
+            .expect("raw close macro")
+            .uses_unsafe_ffi,
+        "pre-hunk raw string close `\"#` followed by `+unsafe {{}}` MUST be detected"
+    );
+
+    // 2. Normal string close in macro token tree followed by `+unsafe {}`
+    let normal_close_macro = concat!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n",
+        "--- a/src/lib.rs\n",
+        "+++ b/src/lib.rs\n",
+        "@@ -10,2 +10,4 @@\n",
+        " \"\n",
+        "+unsafe {}\n",
+        " )\n",
+    );
+    assert!(
+        extract_pr_v1_offline(normal_close_macro)
+            .expect("normal close macro")
+            .uses_unsafe_ffi,
+        "pre-hunk normal string close followed by `+unsafe {{}}` MUST be detected"
+    );
+
+    // 3. Context-opened normal & raw strings enclosing `+unsafe {}` MUST still stay false
+    let safe_enclosed = [
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,3 +10,4 @@\n",
+            " let s = \"\n",
+            "+unsafe {}\n",
+            " \";\n",
+        ),
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -10,3 +10,4 @@\n",
+            " let r = r#\"\n",
+            "+unsafe {}\n",
+            " \"#;\n",
+        ),
+    ];
+    for diff in safe_enclosed {
+        assert!(
+            !extract_pr_v1_offline(diff)
+                .expect("safe enclosed")
+                .uses_unsafe_ffi,
+            "context-opened string enclosing `+unsafe {{}}` MUST stay false:\n{diff}"
+        );
+    }
+}
+
+#[test]
+fn r7_p1_4_multiline_toml_inline_tables_and_oversized_buffer_fail_closed() {
+    // 1. Exact Terra R7 repro A: multiline basic string inside inline table `package = """windows\`
+    let inline_multiline = concat!(
+        "diff --git a/Cargo.toml b/Cargo.toml\n",
+        "--- a/Cargo.toml\n",
+        "+++ b/Cargo.toml\n",
+        "@@ -1,2 +1,4 @@\n",
+        " [dependencies]\n",
+        "+sys = { package = \"\"\"windows\\\n",
+        "+-sys\"\"\", version = \"0.59\" }\n",
+    );
+    assert!(
+        extract_pr_v1_offline(inline_multiline)
+            .expect("inline multiline")
+            .uses_unsafe_ffi,
+        "inline table multiline `package = \"\"\"windows\\` + `-sys\"\"\"` MUST be detected"
+    );
+
+    // 2. Exact Terra R7 repro B: `[dependencies.sys]` with >128 spaces before `-sys`
+    let spaces_200 = " ".repeat(200);
+    let long_continuation_200 = format!(
+        "diff --git a/Cargo.toml b/Cargo.toml\n\
+         --- a/Cargo.toml\n\
+         +++ b/Cargo.toml\n\
+         @@ -1,2 +1,5 @@\n\
+         +[dependencies.sys]\n\
+         +package = \"\"\"windows\\\n\
+         +{spaces_200}-sys\"\"\"\n\
+         +version = \"0.59\"\n"
+    );
+    assert!(
+        extract_pr_v1_offline(&long_continuation_200)
+            .expect("200-space continuation")
+            .uses_unsafe_ffi,
+        "multiline continuation with 200 spaces MUST be detected"
+    );
+
+    // 3. Oversized continuation exceeding buffer cap (>4096 bytes) MUST fail closed (`true`)
+    let spaces_5000 = " ".repeat(5000);
+    let huge_continuation = format!(
+        "diff --git a/Cargo.toml b/Cargo.toml\n\
+         --- a/Cargo.toml\n\
+         +++ b/Cargo.toml\n\
+         @@ -1,2 +1,5 @@\n\
+         +[dependencies.sys]\n\
+         +package = \"\"\"windows\\\n\
+         +{spaces_5000}-sys\"\"\"\n\
+         +version = \"0.59\"\n"
+    );
+    assert!(
+        extract_pr_v1_offline(&huge_continuation)
+            .expect("oversized continuation")
+            .uses_unsafe_ffi,
+        "oversized multiline dependency continuation MUST fail closed"
+    );
+}
+
+#[test]
+fn r7_p1_5_cargo_toml_prehunk_multiline_close_not_skipped_when_default_valid() {
+    // Exact Terra R7 repro: context `description = """` closes pre-hunk string, followed by deps
+    let prehunk_close_basic = concat!(
+        "diff --git a/Cargo.toml b/Cargo.toml\n",
+        "--- a/Cargo.toml\n",
+        "+++ b/Cargo.toml\n",
+        "@@ -10,4 +10,6 @@\n",
+        " description = \"\"\"\n",
+        "+[dependencies]\n",
+        "+windows-sys = \"1\"\n",
+    );
+    assert!(
+        extract_pr_v1_offline(prehunk_close_basic)
+            .expect("prehunk close basic")
+            .uses_unsafe_ffi,
+        "mid-file Cargo.toml hunk closing pre-hunk `\"\"\"` then adding FFI dep MUST be detected"
+    );
+
+    // Literal triple-quote equivalent
+    let prehunk_close_literal = concat!(
+        "diff --git a/Cargo.toml b/Cargo.toml\n",
+        "--- a/Cargo.toml\n",
+        "+++ b/Cargo.toml\n",
+        "@@ -10,4 +10,6 @@\n",
+        " description = '''\n",
+        "+[dependencies]\n",
+        "+windows-sys = \"1\"\n",
+    );
+    assert!(
+        extract_pr_v1_offline(prehunk_close_literal)
+            .expect("prehunk close literal")
+            .uses_unsafe_ffi,
+        "mid-file Cargo.toml hunk closing pre-hunk `'''` then adding FFI dep MUST be detected"
+    );
+}
+
+#[test]
+fn r7_p2_1_http_diagnostics_emit_static_categories_without_numeric_status() {
+    let cases = [
+        (401, 1, "provider rejected credentials"),
+        (403, 1, "provider rejected credentials"),
+        (429, 2, "provider rate-limited"),
+        (503, 2, "provider server error"),
+        (400, 1, "provider request rejected"),
+        (418, 1, "provider request rejected"),
+    ];
+    for (status, expected_reqs, expected_category) in cases {
+        let server = MockServer::start(expected_reqs, move |_idx, _path, _body| {
+            MockReply::json(
+                status,
+                json!({"error": {"message": "raw upstream details"}}),
+            )
+        });
+        let client = Client::new(Config::default())
+            .expect("client")
+            .with_endpoints(server.url("/api/alpha/decisions"), server.url("/gemini"))
+            .with_api_key(Provider::OpenRouter, SecretString::new("or-key-123456"));
+
+        let res = route_with_catalogs(
+            &client,
+            "Rename internal variable",
+            &builtin_playbooks(),
+            &sample_roles(),
+            &RouteOptions {
+                role: Some("researcher".to_owned()),
+                ..RouteOptions::default()
+            },
+            Instant::now(),
+        )
+        .expect("route fallback on HTTP error");
+        assert!(res.fallback_used);
+        let err = res.error.as_deref().unwrap_or("");
+        assert!(
+            err.contains(expected_category),
+            "status {status}: expected static category {expected_category:?}, got {err:?}"
+        );
+        assert!(
+            !err.contains(&status.to_string()),
+            "status {status}: numeric HTTP status MUST NOT be interpolated into diagnostic: {err:?}"
+        );
+        assert!(
+            !err.contains("raw upstream details"),
+            "status {status}: response body MUST NOT leak: {err:?}"
+        );
+    }
 }
