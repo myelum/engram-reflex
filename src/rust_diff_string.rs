@@ -78,7 +78,7 @@ impl StringScanner {
         record_unsafe: bool,
     ) -> Option<usize> {
         let b = line.as_bytes();
-        if let Some((hashes, after_open)) = match_raw_string_open(b, i) {
+        if let Some((hashes, after_open)) = match_raw_string_open(line, i) {
             self.enter(
                 StringKind::Raw(hashes),
                 extern_from_added.filter(|_| b[i] == b'r'),
@@ -87,7 +87,7 @@ impl StringScanner {
             );
             return Some(after_open);
         }
-        if let Some(after_open) = match_prefixed_normal_string_open(b, i) {
+        if let Some(after_open) = match_prefixed_normal_string_open(line, i) {
             self.mode = Some(StringMode::plain(StringKind::Normal));
             return Some(after_open);
         }

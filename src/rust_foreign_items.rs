@@ -2,6 +2,7 @@
 //! speculative `extern` block runner for `rust_foreign_block`.
 
 use crate::rust_diff_lexer::RustDiffLexer;
+use crate::rust_diff_tokens::is_rust_whitespace;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DelimDepth {
@@ -297,7 +298,7 @@ pub(crate) fn scan_speculative_extern_block(hunk_post_lines: &[(bool, &str)]) ->
 
 fn starts_with_fn_return_tail(hunk_post_lines: &[(bool, &str)]) -> bool {
     for &(_, line) in hunk_post_lines {
-        let trimmed = line.trim_start();
+        let trimmed = line.trim_start_matches(is_rust_whitespace);
         if trimmed.is_empty() || trimmed.starts_with("//") {
             continue;
         }

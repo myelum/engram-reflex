@@ -4817,3 +4817,52 @@ fn r13_p1_unicode_and_raw_unicode_identifiers_in_extern_blocks_and_safe_code() {
         );
     }
 }
+
+// ---------- Terra R14 P1 Regression Tests (Rust Pattern_White_Space / Directional Marks) ----------
+
+#[test]
+fn r14_p1_rust_pattern_whitespace_directional_marks_and_bom_cannot_evade_detection() {
+    let must_detect = [
+        // Exact Terra R14 repros: U+200E (LRM) & U+200F (RLM) around `unsafe` / `extern`
+        "@@ -10,1 +10,2 @@\n+\u{200E}unsafe { danger(); }\n",
+        "@@ -10,1 +10,2 @@\n+\u{200F}unsafe { danger(); }\n",
+        "@@ -10,1 +10,2 @@\n+unsafe\u{200E}{ danger(); }\n",
+        "@@ -10,1 +10,2 @@\n+extern\u{200E}\"C\"\u{200F}{ fn f(); }\n",
+        "@@ -10,1 +10,2 @@\n+extern\u{200E}r\"C\"\u{200F}{ fn f(); }\n",
+        "@@ -10,1 +10,2 @@\n+\u{200E}extern \"C\" { fn f(); }\n",
+        "@@ -10,1 +10,2 @@\n+\u{200F}extern \"C\" fn raw() {}\n",
+        // Other Rust Reference Pattern_White_Space chars: U+0085 (NEL), U+2028 (LS), U+2029 (PS), U+FEFF (BOM)
+        "@@ -10,1 +10,2 @@\n+\u{0085}unsafe {}\n",
+        "@@ -10,1 +10,2 @@\n+\u{2028}unsafe {}\n",
+        "@@ -10,1 +10,2 @@\n+\u{2029}unsafe {}\n",
+        "@@ -1,1 +1,2 @@\n+\u{FEFF}unsafe {}\n",
+        // Omitted-opener foreign block with directional mark before `static`
+        concat!(
+            "@@ -40,2 +40,3 @@\n",
+            "     fn existing();\n",
+            "+    \u{200E}static ERRNO: i32;\n",
+            " }\n",
+        ),
+    ];
+    for diff in must_detect {
+        assert!(
+            extract_pr_v1_offline(diff)
+                .expect("parse pattern-whitespace diff")
+                .uses_unsafe_ffi,
+            "Rust Pattern_White_Space / directional marks MUST NOT hide unsafe/FFI:\n{diff}"
+        );
+    }
+
+    // Enclosed prose with U+200E before opening quote still stays safe
+    let enclosed_with_lrm = concat!(
+        "@@ -10,2 +10,3 @@\n",
+        " let s = \u{200E}\"\n",
+        "+unsafe {}\n",
+        " \";\n",
+    );
+    assert!(
+        !extract_pr_v1_offline(enclosed_with_lrm)
+            .expect("parse enclosed prose with lrm")
+            .uses_unsafe_ffi
+    );
+}

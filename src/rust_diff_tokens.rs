@@ -72,16 +72,11 @@ pub(crate) fn looks_like_string_closer_tail(after: &str) -> bool {
         hashes += 1;
         j += 1;
     }
-    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-        j += 1;
-    }
-    if j == bytes.len() {
+    let rest = after[j..].trim_start_matches(is_rust_whitespace);
+    if rest.is_empty() || rest.starts_with("//") {
         return hashes > 0;
     }
-    if j + 1 < bytes.len() && bytes[j] == b'/' && bytes[j + 1] == b'/' {
-        return hashes > 0;
-    }
-    matches!(bytes[j], b';' | b',' | b')' | b']' | b'}')
+    matches!(rest.as_bytes()[0], b';' | b',' | b')' | b']' | b'}')
 }
 
 /// Return `true` when a quote at `quote_pos` looks like an in-hunk Rust string opener
@@ -90,17 +85,15 @@ pub(crate) fn looks_like_in_hunk_string_opener(line: &str, quote_pos: usize) -> 
     if looks_like_string_closer_tail(&line[quote_pos + 1..]) {
         return false;
     }
-    let before = &line.as_bytes()[..quote_pos];
-    if has_string_literal_prefix(before) {
-        return true;
-    }
-    preceded_by_rust_value_introducer(before)
+    let before = &line[..quote_pos];
+    has_string_literal_prefix(before) || preceded_by_rust_value_introducer(before)
 }
 
-fn has_string_literal_prefix(before: &[u8]) -> bool {
-    let mut j = before.len();
+fn has_string_literal_prefix(before: &str) -> bool {
+    let b = before.as_bytes();
+    let mut j = b.len();
     let mut hashes = 0usize;
-    while j > 0 && before[j - 1] == b'#' {
+    while j > 0 && b[j - 1] == b'#' {
         hashes += 1;
         j -= 1;
     }
@@ -108,46 +101,42 @@ fn has_string_literal_prefix(before: &[u8]) -> bool {
         return false;
     }
     if hashes > 0 {
-        if before[j - 1] != b'r' {
+        if b[j - 1] != b'r' {
             return false;
         }
         j -= 1;
-        if j > 0 && matches!(before[j - 1], b'b' | b'c') {
+        if j > 0 && matches!(b[j - 1], b'b' | b'c') {
             j -= 1;
         }
-        return j == 0 || !is_ident_byte(before[j - 1]);
+        return !prev_char_is_ident_continue(before, j);
     }
-    let last = before[j - 1];
+    let last = b[j - 1];
     if !matches!(last, b'r' | b'b' | b'c') {
         return false;
     }
     j -= 1;
-    if last == b'r' && j > 0 && matches!(before[j - 1], b'b' | b'c') {
+    if last == b'r' && j > 0 && matches!(b[j - 1], b'b' | b'c') {
         j -= 1;
     }
-    j == 0 || !is_ident_byte(before[j - 1])
+    !prev_char_is_ident_continue(before, j)
 }
 
-fn preceded_by_rust_value_introducer(before: &[u8]) -> bool {
-    let mut end = before.len();
-    while end > 0 && before[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    if end == 0 {
+fn preceded_by_rust_value_introducer(before: &str) -> bool {
+    let trimmed = before.trim_end_matches(is_rust_whitespace);
+    let Some(last_ch) = trimmed.chars().next_back() else {
         return false;
-    }
-    let last = before[end - 1];
-    if is_value_introducer_byte(last) {
+    };
+    if last_ch.is_ascii() && is_value_introducer_byte(last_ch as u8) {
         return true;
     }
-    if is_ident_byte(last) {
-        let mut start = end - 1;
-        while start > 0 && is_ident_byte(before[start - 1]) {
-            start -= 1;
-        }
-        if let Ok(ident) = std::str::from_utf8(&before[start..end]) {
-            return is_value_introducer_ident(ident);
-        }
+    if is_ident_continue_char(last_ch) {
+        let start = trimmed
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| is_ident_continue_char(c))
+            .last()
+            .map_or(trimmed.len(), |(idx, _)| idx);
+        return is_value_introducer_ident(&trimmed[start..]);
     }
     false
 }
@@ -226,7 +215,8 @@ pub(crate) fn is_post_string_keyword(ident: &str) -> bool {
     matches!(ident, "as" | "if" | "else")
 }
 
-pub(crate) fn match_raw_string_open(b: &[u8], i: usize) -> Option<(usize, usize)> {
+pub(crate) fn match_raw_string_open(line: &str, i: usize) -> Option<(usize, usize)> {
+    let b = line.as_bytes();
     let prefix_len = if b[i] == b'r' {
         1
     } else if i + 1 < b.len() && matches!(b[i], b'b' | b'c') && b[i + 1] == b'r' {
@@ -234,7 +224,7 @@ pub(crate) fn match_raw_string_open(b: &[u8], i: usize) -> Option<(usize, usize)
     } else {
         return None;
     };
-    if i > 0 && is_ident_byte(b[i - 1]) {
+    if prev_char_is_ident_continue(line, i) {
         return None;
     }
     let mut j = i + prefix_len;
@@ -246,24 +236,26 @@ pub(crate) fn match_raw_string_open(b: &[u8], i: usize) -> Option<(usize, usize)
     (j < b.len() && b[j] == b'"').then_some((hashes, j + 1))
 }
 
-pub(crate) fn match_prefixed_normal_string_open(b: &[u8], i: usize) -> Option<usize> {
+pub(crate) fn match_prefixed_normal_string_open(line: &str, i: usize) -> Option<usize> {
+    let b = line.as_bytes();
     if i + 1 < b.len()
         && matches!(b[i], b'b' | b'c')
         && b[i + 1] == b'"'
-        && (i == 0 || !is_ident_byte(b[i - 1]))
+        && !prev_char_is_ident_continue(line, i)
     {
         return Some(i + 2);
     }
     None
 }
 
-pub(crate) fn match_char_or_byte_literal(b: &[u8], i: usize) -> Option<usize> {
+pub(crate) fn match_char_or_byte_literal(line: &str, i: usize) -> Option<usize> {
+    let b = line.as_bytes();
     let quote_pos = if b[i] == b'\'' {
         i
     } else if i + 1 < b.len()
         && b[i] == b'b'
         && b[i + 1] == b'\''
-        && (i == 0 || !is_ident_byte(b[i - 1]))
+        && !prev_char_is_ident_continue(line, i)
     {
         i + 1
     } else {
@@ -316,20 +308,56 @@ pub(crate) fn is_line_continuation_backslash(b: &[u8], i: usize) -> bool {
     i + 1 == b.len() || (i + 2 == b.len() && b[i + 1] == b'\r')
 }
 
-/// Return `true` when `ch` can start a Rust identifier (ASCII `[A-Za-z_]` or non-ASCII
-/// Unicode non-whitespace/non-control scalar, covering XID_Start with zero extra crates).
-pub(crate) fn is_ident_start_char(ch: char) -> bool {
-    ch.is_ascii_alphabetic()
-        || ch == '_'
-        || (!ch.is_ascii() && !ch.is_whitespace() && !ch.is_control())
+/// Return `true` for every Rust Reference `Pattern_White_Space` character
+/// (`\t`, `\n`, `\x0b`, `\x0c`, `\r`, `' '`, U+0085, U+200E LRM, U+200F RLM, U+2028,
+/// U+2029), UTF-8 BOM (`U+FEFF`), and standard Unicode whitespace.
+pub(crate) fn is_rust_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0009}'
+            ..='\u{000D}'
+                | ' '
+                | '\u{0085}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{FEFF}'
+    ) || ch.is_whitespace()
 }
 
-/// Return `true` when `ch` can continue a Rust identifier (ASCII `[A-Za-z0-9_]` or
-/// non-ASCII Unicode non-whitespace/non-control scalar, covering XID_Continue).
+fn is_unicode_format_or_bidi(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Return `true` when `ch` can start a Rust identifier (`_` or Unicode `Alphabetic`,
+/// strictly excluding Rust `Pattern_White_Space`, bidi/format controls, and punctuation).
+pub(crate) fn is_ident_start_char(ch: char) -> bool {
+    ch == '_' || ch.is_alphabetic()
+}
+
+/// Return `true` when `ch` can continue a Rust identifier (`_`, Unicode `Alphanumeric`,
+/// or non-ASCII combining mark, strictly excluding Rust `Pattern_White_Space`, controls,
+/// and bidi/format characters).
 pub(crate) fn is_ident_continue_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric()
-        || ch == '_'
-        || (!ch.is_ascii() && !ch.is_whitespace() && !ch.is_control())
+    ch == '_'
+        || ch.is_alphanumeric()
+        || (!ch.is_ascii()
+            && !is_rust_whitespace(ch)
+            && !ch.is_control()
+            && !is_unicode_format_or_bidi(ch))
+}
+
+fn prev_char_is_ident_continue(line: &str, i: usize) -> bool {
+    line.get(..i)
+        .and_then(|prefix| prefix.chars().next_back())
+        .is_some_and(is_ident_continue_char)
 }
 
 /// Scan a Rust identifier starting at byte offset `start` in `line`, returning its end byte offset.
@@ -347,10 +375,6 @@ pub(crate) fn scan_ident_end(line: &str, start: usize) -> Option<usize> {
         end += ch.len_utf8();
     }
     Some(end)
-}
-
-pub(crate) fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
 }
 
 /// Fail-closed ABI check: any undecodable ABI literal or any ABI other than exact `"Rust"`

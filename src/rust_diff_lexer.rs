@@ -8,8 +8,9 @@
 use crate::rust_diff_string::{StringCloseResult, StringKind, StringMode, StringScanner};
 use crate::rust_diff_tokens::{
     advance_block_comment, is_ffi_attr, is_ffi_ident, is_post_string_delimiter_byte,
-    is_post_string_keyword, is_value_introducer_byte, is_value_introducer_ident,
-    looks_like_in_hunk_string_opener, match_char_or_byte_literal, scan_ident_end,
+    is_post_string_keyword, is_rust_whitespace, is_value_introducer_byte,
+    is_value_introducer_ident, looks_like_in_hunk_string_opener, match_char_or_byte_literal,
+    scan_ident_end,
 };
 use crate::rust_foreign_block::ForeignBlockTracker;
 
@@ -163,6 +164,13 @@ impl RustDiffLexer {
                 i += 1;
                 continue;
             }
+            if b[i] >= 0x80
+                && let Some(ch) = line[i..].chars().next()
+                && is_rust_whitespace(ch)
+            {
+                i += ch.len_utf8();
+                continue;
+            }
             if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
                 break;
             }
@@ -177,7 +185,7 @@ impl RustDiffLexer {
                 i = after_open;
                 continue;
             }
-            if let Some(after_char) = match_char_or_byte_literal(b, i) {
+            if let Some(after_char) = match_char_or_byte_literal(line, i) {
                 found |= self.note_code_token(false, record_unsafe);
                 self.foreign.on_literal(record_unsafe);
                 self.prev = PrevToken::None;
