@@ -16,6 +16,9 @@ use crate::cli_io::{load_boot_packet, load_diff_input, read_text_arg};
 use crate::cli_v2::{
     ExtractCmdArgs, RouteCmdArgs, check_command_no_egress, run_extract, run_route,
 };
+use crate::cli_v21::{
+    BatchPreflightCmdArgs, VisualCheckCmdArgs, run_batch_preflight, run_visual_check,
+};
 
 /// Lean System-1 calibrated decision CLI (OpenRouter + Gemini Decisions API).
 #[derive(Debug, Parser)]
@@ -207,6 +210,12 @@ pub enum Commands {
 
     /// Spawn-time playbook (0..2), MCP profile, and tier router clamped by roles.json
     Route(RouteCmdArgs),
+
+    /// Single-call batched boot rerank + spawn-time playbook/tier preflight
+    BatchPreflight(BatchPreflightCmdArgs),
+
+    /// Opt-in closed-world Gemini UI screenshot defect check (strict zero-egress block)
+    VisualCheck(VisualCheckCmdArgs),
 }
 
 /// Run the parsed CLI against an optional pre-constructed `Client`.
@@ -346,6 +355,8 @@ fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
         }
         Commands::Extract(args) => run_extract(args, client),
         Commands::Route(args) => run_route(args, client),
+        Commands::BatchPreflight(args) => run_batch_preflight(args, client),
+        Commands::VisualCheck(args) => run_visual_check(args, client),
     }
 }
 
