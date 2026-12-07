@@ -89,7 +89,10 @@ pub use route_offline::{
     RolesCatalog, builtin_playbooks, clamp_tier_upward, detect_deterministic_risk_flags,
     load_playbooks, load_roles_catalog, score_playbooks_offline, select_mcp_profile,
 };
-pub use secret::{SecretString, expand_tilde, expand_tilde_with_env, load_api_key, redact_secrets};
+pub use secret::{
+    SecretString, expand_tilde, expand_tilde_with_env, load_api_key, redact_secrets,
+    scrub_home_paths, scrub_home_paths_with_env,
+};
 pub use types::{
     Answer, AnswerValue, DecisionRequest, DecisionResponse, Question, normalize_questions,
 };

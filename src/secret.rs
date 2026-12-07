@@ -113,6 +113,104 @@ pub fn redact_secrets(text: &str, secrets: &[&SecretString]) -> String {
     cleaned
 }
 
+/// Replace occurrences of the current user's `$HOME` / `USERPROFILE` directory prefix
+/// (and its canonicalized path, if distinct) with `~` so local user paths never leak
+/// in error messages or JSON diagnostics.
+pub fn scrub_home_paths(text: &str) -> String {
+    let mut prefixes = collect_home_prefixes(|name| std::env::var(name).ok());
+    let mut canonical = Vec::new();
+    for prefix in &prefixes {
+        if let Ok(resolved) = fs::canonicalize(prefix)
+            && let Some(s) = resolved.to_str()
+        {
+            let trimmed = s.trim_end_matches(['/', '\\']);
+            if trimmed.len() > 1
+                && !prefixes.iter().any(|p| p == trimmed)
+                && !canonical.iter().any(|p| p == trimmed)
+            {
+                canonical.push(trimmed.to_owned());
+            }
+        }
+    }
+    prefixes.extend(canonical);
+    scrub_prefixes(text, &mut prefixes)
+}
+
+/// Injectable variant of `scrub_home_paths` for deterministic unit testing.
+pub fn scrub_home_paths_with_env<F>(text: &str, env_lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut prefixes = collect_home_prefixes(env_lookup);
+    scrub_prefixes(text, &mut prefixes)
+}
+
+fn collect_home_prefixes<F>(env_lookup: F) -> Vec<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut prefixes = Vec::new();
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(raw) = env_lookup(var) {
+            let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+            if trimmed.len() > 1 && !prefixes.iter().any(|p| p == trimmed) {
+                prefixes.push(trimmed.to_owned());
+            }
+        }
+    }
+    prefixes
+}
+
+fn scrub_prefixes(text: &str, prefixes: &mut [String]) -> String {
+    if prefixes.is_empty() {
+        return text.to_owned();
+    }
+    prefixes.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    let mut cleaned = text.to_owned();
+    for prefix in prefixes.iter() {
+        cleaned = replace_path_prefix(&cleaned, prefix);
+    }
+    cleaned
+}
+
+fn replace_path_prefix(text: &str, prefix: &str) -> String {
+    if prefix.is_empty() || !text.contains(prefix) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(prefix) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + prefix.len()..];
+        let at_boundary = after.chars().next().is_none_or(|c| {
+            matches!(
+                c,
+                '/' | '\\'
+                    | ':'
+                    | ' '
+                    | '\t'
+                    | '\n'
+                    | '\r'
+                    | '"'
+                    | '\''
+                    | ','
+                    | ';'
+                    | ')'
+                    | ']'
+                    | '}'
+            )
+        });
+        if at_boundary {
+            out.push('~');
+        } else {
+            out.push_str(prefix);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Read ONLY allowed API key entries (`OPENROUTER_API_KEY`, `GEMINI_API_KEY`)
 /// from the configured env file. Explicitly refuses `anthropic.env`.
 pub fn parse_env_file(path: &Path) -> Result<HashMap<String, SecretString>, String> {
@@ -125,8 +223,12 @@ pub fn parse_env_file(path: &Path) -> Result<HashMap<String, SecretString>, Stri
     if !path.is_file() {
         return Ok(HashMap::new());
     }
-    let content = fs::read_to_string(path)
-        .map_err(|err| format!("failed to read secrets file {}: {err}", path.display()))?;
+    let content = fs::read_to_string(path).map_err(|err| {
+        scrub_home_paths(&format!(
+            "failed to read secrets file {}: {err}",
+            path.display()
+        ))
+    })?;
     let mut found = HashMap::new();
     for raw_line in content.lines() {
         let Some((key, val)) = parse_env_line(raw_line) else {
@@ -200,4 +302,34 @@ where
         return Ok(secret.clone());
     }
     Err(format!("missing API key for {provider} ({env_var})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrubs_home_and_userprofile_without_mangling_siblings() {
+        let env = |name: &str| match name {
+            "HOME" => Some("/home/alice/".to_owned()),
+            "USERPROFILE" => Some(r"C:\Users\alice\".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            scrub_home_paths_with_env("file not found: /home/alice/shots/ui.png", env),
+            "file not found: ~/shots/ui.png"
+        );
+        assert_eq!(
+            scrub_home_paths_with_env(r"failed to read C:\Users\alice\secrets.env: denied", env),
+            r"failed to read ~\secrets.env: denied"
+        );
+        assert_eq!(
+            scrub_home_paths_with_env("other user: /home/alice2/shots/ui.png", env),
+            "other user: /home/alice2/shots/ui.png"
+        );
+        assert_eq!(
+            scrub_home_paths_with_env("root path /tmp/x", |_| Some("/".to_owned())),
+            "root path /tmp/x"
+        );
+    }
 }

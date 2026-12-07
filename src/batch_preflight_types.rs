@@ -75,7 +75,7 @@ impl BatchPreflightOptions {
             roles_path: self.roles_path.clone(),
             max_playbooks: self.max_playbooks,
             min_score: self.min_score,
-            model: self.model.clone(),
+            model: normalize_optional_model(self.model.as_deref()),
             timeout_ms: self.timeout_ms,
             offline: self.offline,
         }
@@ -164,9 +164,15 @@ pub(crate) fn build_combined_request(
         questions,
         media_paths: Vec::new(),
         provider: Some(Provider::OpenRouter),
-        model: opts.model.clone(),
+        model: normalize_optional_model(opts.model.as_deref()),
         timeout_ms: Some(timeout_ms),
     }
+}
+
+fn normalize_optional_model(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn append_memory_questions(

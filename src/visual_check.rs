@@ -14,8 +14,9 @@ use crate::client::Client;
 use crate::config::Provider;
 use crate::egress::check_no_egress_sentinel;
 use crate::media::{ContentBlock, build_media_block};
-use crate::secret::{SecretString, expand_tilde_path, redact_secrets};
+use crate::secret::{SecretString, expand_tilde_path, redact_secrets, scrub_home_paths};
 use crate::types::{DecisionRequest, DecisionResponse, Question};
+use crate::wire::WireInput;
 
 pub const VISUAL_CHECK_SCHEMA: &str = "visual_check.v1";
 pub const VISUAL_CHECK_MODEL: &str = "gemini-decision-1";
@@ -120,24 +121,33 @@ pub fn visual_check(
         Ok(q) => q,
         Err(msg) => return error_result("invalid_input", msg, false, 0),
     };
-    match build_media_block(image_path) {
-        Ok(ContentBlock::Image { .. }) => {}
+    let img_block = match build_media_block(image_path) {
+        Ok(block @ ContentBlock::Image { .. }) => block,
         Ok(_) => {
             let msg = format!("visual-check requires an image: {}", image_path.display());
             return error_result("invalid_input", msg, false, 0);
         }
         Err(msg) => return error_result("invalid_input", msg, false, 0),
-    }
+    };
 
+    let prompt = "Inspect this rendered UI screenshot carefully and evaluate each closed-world visual defect check.".to_owned();
+    let content = WireInput::Blocks(vec![
+        ContentBlock::Text {
+            text: prompt.clone(),
+        },
+        img_block,
+    ]);
     let req = DecisionRequest {
-        text: "Inspect this rendered UI screenshot carefully and evaluate each closed-world visual defect check.".to_owned(),
-        media_paths: vec![image_path.to_path_buf()],
+        text: prompt,
+        media_paths: Vec::new(),
         questions: questions.clone(),
         provider: Some(Provider::Gemini),
         model: Some(VISUAL_CHECK_MODEL.to_owned()),
         timeout_ms: Some(opts.timeout_ms),
     };
-    let resp = client.decide(&req);
+    let outcome = client.decide_with_content(&req, content);
+    let resp = outcome.response;
+    let sockets_dialed = u8::from(outcome.dialed);
 
     if resp.offline {
         let msg = resp
@@ -149,15 +159,14 @@ pub fn visual_check(
         let raw = resp
             .error
             .unwrap_or_else(|| "visual-check upstream request failed".to_owned());
-        let sockets = u8::from(!raw.contains("missing API key"));
         return error_result(
             "upstream_error",
             sanitize_online_error(&raw),
             false,
-            sockets,
+            sockets_dialed,
         );
     }
-    evaluate_visual_answers(&questions, &resp, opts.threshold, started)
+    evaluate_visual_answers(&questions, &resp, opts.threshold, started, sockets_dialed)
 }
 
 fn resolve_zero_egress_block(
@@ -192,6 +201,17 @@ fn validate_and_build_questions(
         if clean_id.is_empty() || clean_criteria.is_empty() {
             return Err(format!("invalid custom check: {qid:?}"));
         }
+        if DEFAULT_VISUAL_CHECKS
+            .iter()
+            .any(|(builtin, _)| *builtin == clean_id)
+        {
+            return Err(format!(
+                "custom check {clean_id:?} collides with built-in visual check"
+            ));
+        }
+        if questions.contains_key(clean_id) {
+            return Err(format!("duplicate custom check id: {clean_id:?}"));
+        }
         questions.insert(clean_id.to_owned(), Question::noul(clean_criteria));
     }
     Ok(questions)
@@ -202,13 +222,14 @@ fn evaluate_visual_answers(
     resp: &DecisionResponse,
     threshold: f64,
     started: Instant,
+    sockets_dialed: u8,
 ) -> VisualCheckResult {
     let mut checks = BTreeMap::new();
     let mut defects_detected = Vec::new();
     for qid in questions.keys() {
         let (p, conf) = match extract_noul_prob(qid, resp) {
             Ok(pair) => pair,
-            Err((code, msg)) => return error_result(code, msg, false, 1),
+            Err((code, msg)) => return error_result(code, msg, false, sockets_dialed),
         };
         let detected = p >= threshold;
         if detected {
@@ -256,6 +277,9 @@ fn extract_noul_prob(
             format!("{qid} probability out of 0..=1"),
         ));
     }
+    if !ans.confidence.is_finite() || !(0.0..=1.0).contains(&ans.confidence) {
+        return Err(("invalid_response", format!("{qid} confidence out of 0..=1")));
+    }
     Ok((p_true, ans.confidence))
 }
 
@@ -282,7 +306,7 @@ fn error_result(
         schema: VISUAL_CHECK_SCHEMA.to_owned(),
         error: VisualCheckError {
             code: code.to_owned(),
-            message,
+            message: scrub_home_paths(&message),
         },
         offline,
         sockets_dialed,
@@ -291,4 +315,43 @@ fn error_result(
 
 fn round_four(val: f64) -> f64 {
     (val * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Answer, AnswerValue};
+
+    #[test]
+    fn rejects_non_finite_confidence_in_extract_noul_prob() {
+        for bad_conf in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] {
+            let mut probs = BTreeMap::new();
+            probs.insert("true".to_owned(), 0.2);
+            probs.insert("false".to_owned(), 0.8);
+            let mut answers = BTreeMap::new();
+            answers.insert(
+                "blank_or_crashed".to_owned(),
+                Answer {
+                    kind: "noul".to_owned(),
+                    value: AnswerValue::Bool(false),
+                    probabilities: probs,
+                    confidence: bad_conf,
+                    legend: None,
+                },
+            );
+            let resp = DecisionResponse {
+                ok: true,
+                provider: Provider::Gemini,
+                model: VISUAL_CHECK_MODEL.to_owned(),
+                latency_ms: 1,
+                cost_usd: None,
+                input_tokens: None,
+                answers,
+                error: None,
+                offline: false,
+            };
+            let err = extract_noul_prob("blank_or_crashed", &resp).expect_err("must reject");
+            assert_eq!(err.0, "invalid_response");
+        }
+    }
 }

@@ -522,3 +522,315 @@ fn mock_gemini_clean_screenshot_passes_and_respects_threshold() {
         other => panic!("expected Evaluated pass, got {other:?}"),
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn symlink_image_into_no_egress_dir_blocks_with_zero_sockets() {
+    use std::os::unix::fs::symlink;
+
+    let guard = ZeroConnectionGuard::start();
+    let home = TempDir::new().expect("home");
+    let clean_dir = TempDir::new().expect("clean");
+    let protected_repo = TempDir::new().expect("protected");
+    std::fs::create_dir_all(protected_repo.path().join(".git")).expect("git");
+    std::fs::create_dir_all(protected_repo.path().join(".engram")).expect("engram");
+    std::fs::write(protected_repo.path().join(".engram/no-egress"), "").expect("sentinel");
+    let real_png = protected_repo.path().join("secret-ui.png");
+    std::fs::write(&real_png, TINY_PNG).expect("write png");
+
+    let link_png = clean_dir.path().join("alias.png");
+    symlink(&real_png, &link_png).expect("symlink");
+
+    // Library call
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(guard.url(), guard.url())
+        .with_api_key(Provider::Gemini, SecretString::new("AIzaSyUnused"));
+    let lib_res = visual_check(&client, &link_png, &VisualCheckOptions::default());
+    let lib_val = serde_json::to_value(&lib_res).expect("val");
+    assert_eq!(lib_val["ok"], false);
+    assert_eq!(lib_val["error"]["code"], "offline_blocked");
+    assert_eq!(lib_val["offline"], true);
+    assert_eq!(lib_val["sockets_dialed"], 0);
+
+    // CLI call
+    let out = run_decide(
+        clean_dir.path(),
+        home.path(),
+        &["visual-check", "--image", link_png.to_str().expect("utf8")],
+        &[],
+    );
+    assert_offline_blocked_cli(&out);
+    guard.assert_zero_connections();
+}
+
+#[test]
+fn rejects_invalid_threshold_timeout_duplicate_and_builtin_check_ids_zero_sockets() {
+    let guard = ZeroConnectionGuard::start();
+    let home = TempDir::new().expect("home");
+    let tmp = TempDir::new().expect("tmp");
+    let png_path = tmp.path().join("shot.png");
+    std::fs::write(&png_path, TINY_PNG).expect("png");
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(guard.url(), guard.url())
+        .with_api_key(Provider::Gemini, SecretString::new("AIzaSyUnused"));
+
+    // Invalid thresholds: NaN, <0, >1
+    for bad_threshold in [f64::NAN, -0.01, 1.01] {
+        let opts = VisualCheckOptions {
+            threshold: bad_threshold,
+            ..Default::default()
+        };
+        let val = serde_json::to_value(visual_check(&client, &png_path, &opts)).expect("json");
+        assert_eq!(val["ok"], false);
+        assert_eq!(val["schema"], VISUAL_CHECK_SCHEMA);
+        assert_eq!(val["error"]["code"], "invalid_input");
+        assert_eq!(val["sockets_dialed"], 0);
+    }
+
+    // timeout_ms == 0
+    let zero_timeout = VisualCheckOptions {
+        timeout_ms: 0,
+        ..Default::default()
+    };
+    let val_to =
+        serde_json::to_value(visual_check(&client, &png_path, &zero_timeout)).expect("json");
+    assert_eq!(val_to["ok"], false);
+    assert_eq!(val_to["error"]["code"], "invalid_input");
+    assert_eq!(val_to["sockets_dialed"], 0);
+
+    // Library: custom check colliding with built-in ID & whitespace-duplicate ID
+    let mut builtin_collision = BTreeMap::new();
+    builtin_collision.insert("blank_or_crashed".to_owned(), "Always false?".to_owned());
+    let val_col = serde_json::to_value(visual_check(
+        &client,
+        &png_path,
+        &VisualCheckOptions {
+            custom_checks: builtin_collision,
+            ..Default::default()
+        },
+    ))
+    .expect("json");
+    assert_eq!(val_col["ok"], false);
+    assert_eq!(val_col["error"]["code"], "invalid_input");
+    assert_eq!(val_col["sockets_dialed"], 0);
+
+    let mut ws_dup = BTreeMap::new();
+    ws_dup.insert("nav".to_owned(), "Check A".to_owned());
+    ws_dup.insert(" nav ".to_owned(), "Check B".to_owned());
+    let val_ws_dup = serde_json::to_value(visual_check(
+        &client,
+        &png_path,
+        &VisualCheckOptions {
+            custom_checks: ws_dup,
+            ..Default::default()
+        },
+    ))
+    .expect("json");
+    assert_eq!(val_ws_dup["ok"], false);
+    assert_eq!(val_ws_dup["error"]["code"], "invalid_input");
+    assert_eq!(val_ws_dup["sockets_dialed"], 0);
+
+    // CLI: malformed --check, duplicate --check, built-in collision -> typed visual_check.v1 JSON error
+    for bad_args in [
+        vec![
+            "visual-check",
+            "--image",
+            png_path.to_str().expect("utf8"),
+            "--check",
+            "missing_equals",
+        ],
+        vec![
+            "visual-check",
+            "--image",
+            png_path.to_str().expect("utf8"),
+            "--check",
+            "dup=First?",
+            "--check",
+            "dup=Second?",
+        ],
+        vec![
+            "visual-check",
+            "--image",
+            png_path.to_str().expect("utf8"),
+            "--check",
+            "horizontal_overflow=Override?",
+        ],
+    ] {
+        let out = run_decide(tmp.path(), home.path(), &bad_args, &[]);
+        assert_eq!(out.status.code(), Some(1), "args={bad_args:?}");
+        let val: Value = serde_json::from_slice(&out.stdout).expect("typed visual_check.v1 json");
+        assert_eq!(val["ok"], false);
+        assert_eq!(val["schema"], VISUAL_CHECK_SCHEMA);
+        assert_eq!(val["error"]["code"], "invalid_input");
+        assert_eq!(val["sockets_dialed"], 0);
+    }
+
+    guard.assert_zero_connections();
+}
+
+#[test]
+fn scrubs_home_path_and_tracks_zero_sockets_on_pre_dial_errors() {
+    let guard = ZeroConnectionGuard::start();
+    let fake_home = TempDir::new().expect("fake home");
+    let clean_cwd = TempDir::new().expect("cwd");
+    let home_str = fake_home.path().to_str().expect("utf8");
+
+    // 1. CLI missing image inside $HOME -> error message must scrub $HOME to ~
+    let missing_img = fake_home.path().join("shots/missing.png");
+    let out_missing = run_decide(
+        clean_cwd.path(),
+        fake_home.path(),
+        &[
+            "visual-check",
+            "--image",
+            missing_img.to_str().expect("utf8"),
+        ],
+        &[],
+    );
+    assert_eq!(out_missing.status.code(), Some(1));
+    let stdout_missing = String::from_utf8_lossy(&out_missing.stdout);
+    assert!(
+        !stdout_missing.contains(home_str),
+        "HOME path leaked in missing-image error: {stdout_missing}"
+    );
+    assert!(
+        stdout_missing.contains("~/shots/missing.png"),
+        "expected ~ scrubbed path: {stdout_missing}"
+    );
+
+    // 2. CLI non-image inside $HOME -> error message must scrub $HOME to ~
+    let pdf_in_home = fake_home.path().join("shots/doc.pdf");
+    std::fs::create_dir_all(pdf_in_home.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&pdf_in_home, b"%PDF-1.4\nfake").expect("pdf");
+    let out_pdf = run_decide(
+        clean_cwd.path(),
+        fake_home.path(),
+        &[
+            "visual-check",
+            "--image",
+            pdf_in_home.to_str().expect("utf8"),
+        ],
+        &[],
+    );
+    assert_eq!(out_pdf.status.code(), Some(1));
+    let stdout_pdf = String::from_utf8_lossy(&out_pdf.stdout);
+    assert!(
+        !stdout_pdf.contains(home_str),
+        "HOME path leaked in non-image error: {stdout_pdf}"
+    );
+
+    // 3. .engram/no-egress sentinel inside $HOME -> offline_blocked, 0 sockets, $HOME scrubbed
+    let protected_in_home = fake_home.path().join("secret-repo");
+    std::fs::create_dir_all(protected_in_home.join(".git")).expect("git");
+    std::fs::create_dir_all(protected_in_home.join(".engram")).expect("engram");
+    std::fs::write(protected_in_home.join(".engram/no-egress"), "").expect("sentinel");
+    let out_sentinel_home = run_decide(
+        clean_cwd.path(),
+        fake_home.path(),
+        &[
+            "visual-check",
+            "--image",
+            protected_in_home.join("ui.png").to_str().expect("utf8"),
+        ],
+        &[],
+    );
+    assert_offline_blocked_cli(&out_sentinel_home);
+    let stdout_sentinel = String::from_utf8_lossy(&out_sentinel_home.stdout);
+    assert!(
+        !stdout_sentinel.contains(home_str),
+        "HOME path leaked in no-egress error: {stdout_sentinel}"
+    );
+    guard.assert_zero_connections();
+}
+
+#[test]
+fn tracks_zero_sockets_and_scrubs_home_on_pre_dial_secrets_error() {
+    let guard = ZeroConnectionGuard::start();
+    let fake_home = TempDir::new().expect("fake home");
+    let clean_cwd = TempDir::new().expect("cwd");
+    let home_str = fake_home.path().to_str().expect("utf8");
+
+    // Pre-dial error (unreadable non-UTF-8 secrets file inside $HOME, NOT "missing API key")
+    // -> sockets_dialed == 0 AND $HOME scrubbed from error JSON
+    let png_path = clean_cwd.path().join("shot.png");
+    std::fs::write(&png_path, TINY_PNG).expect("png");
+    let bad_secrets = fake_home.path().join("bad-secrets.env");
+    std::fs::write(&bad_secrets, [0xff_u8, 0xfe, 0xfd]).expect("write invalid utf8 secrets");
+    let cfg_path = clean_cwd.path().join("cfg.json");
+    std::fs::write(
+        &cfg_path,
+        json!({ "secrets_file": bad_secrets.to_str().expect("utf8") }).to_string(),
+    )
+    .expect("write cfg");
+    let out_secrets = run_decide(
+        clean_cwd.path(),
+        fake_home.path(),
+        &[
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "visual-check",
+            "--image",
+            png_path.to_str().expect("utf8"),
+        ],
+        &[],
+    );
+    assert_eq!(out_secrets.status.code(), Some(1));
+    let stdout_secrets = String::from_utf8_lossy(&out_secrets.stdout);
+    assert!(
+        !stdout_secrets.contains(home_str),
+        "HOME path leaked in secrets error: {stdout_secrets}"
+    );
+    assert!(
+        stdout_secrets.contains("~/bad-secrets.env"),
+        "expected scrubbed ~/bad-secrets.env, got: {stdout_secrets}"
+    );
+    let val: Value = serde_json::from_str(&stdout_secrets).expect("val");
+    assert_eq!(val["ok"], false);
+    assert_eq!(val["error"]["code"], "upstream_error");
+    assert_eq!(
+        val["sockets_dialed"], 0,
+        "pre-dial secrets error must report sockets_dialed == 0, got {val}"
+    );
+
+    guard.assert_zero_connections();
+}
+
+#[test]
+fn rejects_out_of_range_confidence_in_visual_check() {
+    let tmp = TempDir::new().expect("tmp");
+    let png_path = tmp.path().join("shot.png");
+    std::fs::write(&png_path, TINY_PNG).expect("png");
+
+    for bad_conf in [1.5, -0.2] {
+        let server = MockHttpServer::start(1, move |_idx, _req| {
+            MockReply {
+            status: 200,
+            body: json!({
+                "model": VISUAL_CHECK_MODEL,
+                "answers": {
+                    "blank_or_crashed": { "type": "noul", "noul": 0.02, "confidence": bad_conf },
+                    "clipped_or_overlapping_text": { "type": "noul", "noul": 0.05, "confidence": 0.95 },
+                    "broken_layout_or_theme": { "type": "noul", "noul": 0.04, "confidence": 0.96 },
+                    "horizontal_overflow": { "type": "noul", "noul": 0.05, "confidence": 0.95 }
+                }
+            })
+            .to_string(),
+        }
+        });
+
+        let client = Client::new(Config::default())
+            .expect("client")
+            .with_endpoints(server.url("/unused"), server.url("/v1beta/decisions"))
+            .with_api_key(Provider::Gemini, SecretString::new("AIzaSyTest"));
+
+        let res = visual_check(&client, &png_path, &VisualCheckOptions::default());
+        let _ = server.finish();
+        let val = serde_json::to_value(&res).expect("val");
+        assert_eq!(val["ok"], false, "bad_conf={bad_conf} must fail: {val}");
+        assert_eq!(val["error"]["code"], "invalid_response");
+        assert_eq!(val["sockets_dialed"], 1);
+    }
+}

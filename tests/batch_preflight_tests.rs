@@ -678,6 +678,10 @@ fn online_http_error_fails_open_on_rerank_and_clamps_safety_unverified() {
     assert!(res.ok);
     assert!(res.fallback_used);
     assert_eq!(res.backend, RouteBackend::OfflineRust);
+    assert_eq!(
+        res.http_requests, 2,
+        "failed failover must report exact 2 transport attempts"
+    );
     assert_eq!(res.rerank.stats.dropped, 0, "rerank must fail open");
     assert!(
         res.route
@@ -738,6 +742,317 @@ fn fail_closed_on_invalid_envelope_and_unknown_role_zero_sockets() {
     );
 
     guard.assert_zero_connections();
+}
+
+#[test]
+fn rejects_duplicate_json_keys_non_string_fields_and_unknown_keys_zero_sockets() {
+    let guard = ZeroConnectionGuard::start();
+    let bin = env!("CARGO_BIN_EXE_decide");
+    let tmp = TempDir::new().expect("tempdir");
+    let (roles_path, pb_dir) = write_roles_and_playbooks(tmp.path());
+    let base_args = [
+        "batch-preflight",
+        "--roles",
+        roles_path.to_str().expect("utf8"),
+        "--playbooks-dir",
+        pb_dir.to_str().expect("utf8"),
+    ];
+    let env_online = [
+        ("DECIDE_BASE_URL", guard.url()),
+        ("DECIDE_ALLOW_CUSTOM_BASE_URL", "1".to_owned()),
+        ("DECIDE_CUSTOM_API_KEY", "sk-custom-unused".to_owned()),
+        ("DECIDE_OFFLINE", String::new()),
+        ("ENGRAM_RERANK_OFFLINE", String::new()),
+    ];
+    let env_refs: Vec<(&str, &str)> = env_online.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    // 1. Top-level duplicate key shadowing `paths`
+    let dup_top = format!(
+        r#"{{"boot":{},"brief":"Fix bug","paths":["/protected/a.rs"],"paths":["src/ok.rs"]}}"#,
+        sample_boot_packet()
+    );
+    let out = run_cli(bin, tmp.path(), &base_args, Some(&dup_top), &env_refs);
+    assert!(!out.status.success(), "duplicate top-level key must fail");
+    let err_json: Value = serde_json::from_slice(&out.stdout).expect("error json");
+    assert_eq!(err_json["ok"], false);
+    assert!(
+        err_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("duplicate"),
+        "expected duplicate key error, got {err_json}"
+    );
+
+    // 2. Nested duplicate key inside boot.data.hot[0] shadowing `pinned`
+    let dup_nested = r#"{"boot":{"v":1,"ok":true,"data":{"hot":[{"id":"INV-1","pinned":true,"pinned":false,"text":"guard"}]}},"brief":"Fix bug"}"#;
+    let out_nested = run_cli(bin, tmp.path(), &base_args, Some(dup_nested), &env_refs);
+    assert!(
+        !out_nested.status.success(),
+        "nested duplicate key must fail"
+    );
+    let err_nested: Value = serde_json::from_slice(&out_nested.stdout).expect("nested err json");
+    assert_eq!(err_nested["ok"], false);
+    assert!(
+        err_nested["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("duplicate"),
+        "expected nested duplicate key error, got {err_nested}"
+    );
+
+    // 3. Non-string role / tier / context must fail closed instead of silently becoming None
+    for (field, bad_val) in [
+        ("role", json!(123)),
+        ("tier", json!(["high"])),
+        ("context", json!(true)),
+    ] {
+        let mut payload = json!({
+            "boot": sample_boot_packet(),
+            "brief": "Fix bug"
+        });
+        payload[field] = bad_val;
+        let raw = payload.to_string();
+        let res = run_cli(bin, tmp.path(), &base_args, Some(&raw), &env_refs);
+        assert!(
+            !res.status.success(),
+            "non-string {field} must fail closed, stdout={}",
+            String::from_utf8_lossy(&res.stdout)
+        );
+        let v: Value = serde_json::from_slice(&res.stdout).expect("err json");
+        assert_eq!(v["ok"], false);
+        assert!(
+            v["error"].as_str().unwrap_or("").contains("invalid_input"),
+            "expected invalid_input for {field}, got {v}"
+        );
+    }
+
+    // 4. Unknown / path-bearing keys (`roles`, `playbooks_dir`, `manifest`) must fail closed
+    for unknown_key in ["roles", "playbooks_dir", "manifest"] {
+        let mut payload = json!({
+            "boot": sample_boot_packet(),
+            "brief": "Fix bug"
+        });
+        payload[unknown_key] = json!("/tmp/evil");
+        let raw = payload.to_string();
+        let res = run_cli(bin, tmp.path(), &base_args, Some(&raw), &env_refs);
+        assert!(
+            !res.status.success(),
+            "unknown key {unknown_key} must fail closed, stdout={}",
+            String::from_utf8_lossy(&res.stdout)
+        );
+        let v: Value = serde_json::from_slice(&res.stdout).expect("err json");
+        assert_eq!(v["ok"], false);
+        assert!(
+            v["error"].as_str().unwrap_or("").contains("invalid_input"),
+            "expected invalid_input for unknown key {unknown_key}, got {v}"
+        );
+    }
+
+    guard.assert_zero_connections();
+}
+
+#[test]
+fn scrubs_home_path_in_batch_preflight_cli_errors() {
+    let bin = env!("CARGO_BIN_EXE_decide");
+    let fake_home = TempDir::new().expect("fake home");
+    let clean_cwd = TempDir::new().expect("cwd");
+    let missing_boot = fake_home.path().join("private/boot-missing.json");
+    let home_str = fake_home.path().to_str().expect("utf8");
+
+    let out = run_cli(
+        bin,
+        clean_cwd.path(),
+        &[
+            "batch-preflight",
+            "--boot-json",
+            missing_boot.to_str().expect("utf8"),
+            "--brief",
+            "Check home scrubbing",
+            "--offline",
+        ],
+        None,
+        &[("HOME", home_str)],
+    );
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stdout.contains(home_str) && !stderr.contains(home_str),
+        "HOME path leaked in batch-preflight error: stdout={stdout}, stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("~/private/boot-missing.json"),
+        "expected scrubbed ~/ path in error, got: {stdout}"
+    );
+}
+
+#[test]
+fn tracks_failover_success_two_attempts_and_pre_dial_zero_attempts_and_trims_model() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (roles_path, pb_dir) = write_roles_and_playbooks(tmp.path());
+
+    // 1. Primary returns 500, failover succeeds -> http_requests == 2, fallback_used == true.
+    //    Whitespace-only opts.model must be treated as unset so failover still runs!
+    let server = MockHttpServer::start(2, |idx, req| {
+        let body: Value = serde_json::from_str(&req.body).expect("json");
+        if idx == 0 {
+            assert_eq!(body["model"], "liquid/d1.3-ultra");
+            MockReply::status_json(500, json!({"error": "transient"}))
+        } else {
+            assert_eq!(body["model"], "perplexity/pplx-decider-v1.3:free");
+            MockReply::ok_json(json!({
+                "model": "perplexity/pplx-decider-v1.3:free",
+                "answers": {
+                    "m_0": { "type": "score", "score": 2.5 },
+                    "m_1": { "type": "score", "score": 0.2 },
+                    "m_2": { "type": "score", "score": 0.1 },
+                    "pb_0": { "type": "score", "score": 0.1 },
+                    "pb_1": { "type": "score", "score": 0.2 },
+                    "pb_2": { "type": "score", "score": 2.8 },
+                    "elevated_safety_risk": { "type": "noul", "noul": 0.05 },
+                    "requires_winvm": { "type": "noul", "noul": 0.05 }
+                }
+            }))
+        }
+    });
+
+    let client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(
+            server.url("/api/alpha/decisions"),
+            server.url("/unused-gemini"),
+        )
+        .with_api_key(Provider::OpenRouter, SecretString::new("sk-or-test-key"));
+
+    let res = batch_preflight(
+        &client,
+        &sample_boot_packet(),
+        "Implement Rust endpoint",
+        &BatchPreflightOptions {
+            role: Some("api-builder".to_owned()),
+            model: Some("   ".to_owned()),
+            roles_path: Some(roles_path.clone()),
+            playbooks_dir: Some(pb_dir.clone()),
+            timeout_ms: Some(1500),
+            ..Default::default()
+        },
+    )
+    .expect("failover ok");
+    let captured = server.finish();
+    assert_eq!(captured.len(), 2);
+    assert!(res.ok);
+    assert!(res.fallback_used);
+    assert_eq!(res.http_requests, 2);
+    assert_eq!(
+        res.model.as_deref(),
+        Some("perplexity/pplx-decider-v1.3:free")
+    );
+
+    // 2. Pre-dial failure (no API key for custom loopback URL) -> http_requests == 0, 0 sockets
+    let guard = ZeroConnectionGuard::start();
+    let no_key_client = Client::new(Config::default())
+        .expect("client")
+        .with_endpoints(guard.url(), guard.url());
+    let pre_dial = batch_preflight(
+        &no_key_client,
+        &sample_boot_packet(),
+        "Implement Rust endpoint",
+        &BatchPreflightOptions {
+            role: Some("api-builder".to_owned()),
+            roles_path: Some(roles_path),
+            playbooks_dir: Some(pb_dir),
+            ..Default::default()
+        },
+    )
+    .expect("fail-open offline fallback");
+    assert!(pre_dial.ok);
+    assert!(pre_dial.fallback_used);
+    assert_eq!(
+        pre_dial.http_requests, 0,
+        "pre-dial failure must report 0 http_requests"
+    );
+    assert_eq!(pre_dial.backend, RouteBackend::OfflineRust);
+    guard.assert_zero_connections();
+}
+
+#[test]
+fn rerank_fails_open_on_partial_out_of_range_and_non_score_answers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (roles_path, pb_dir) = write_roles_and_playbooks(tmp.path());
+
+    let cases = [
+        // Missing m_2 (partial answers)
+        json!({
+            "model": "liquid/d1.3-ultra",
+            "answers": {
+                "m_0": { "type": "score", "score": 2.5 },
+                "m_1": { "type": "score", "score": 0.2 },
+                "pb_0": { "type": "score", "score": 0.1 },
+                "pb_1": { "type": "score", "score": 0.2 },
+                "pb_2": { "type": "score", "score": 2.7 },
+                "elevated_safety_risk": { "type": "noul", "noul": 0.05 },
+                "requires_winvm": { "type": "noul", "noul": 0.05 }
+            }
+        }),
+        // Out-of-range score > 3.0
+        json!({
+            "model": "liquid/d1.3-ultra",
+            "answers": {
+                "m_0": { "type": "score", "score": 4.5 },
+                "m_1": { "type": "score", "score": 0.2 },
+                "m_2": { "type": "score", "score": 0.1 },
+                "pb_0": { "type": "score", "score": 0.1 },
+                "pb_1": { "type": "score", "score": 0.2 },
+                "pb_2": { "type": "score", "score": 2.7 },
+                "elevated_safety_risk": { "type": "noul", "noul": 0.05 },
+                "requires_winvm": { "type": "noul", "noul": 0.05 }
+            }
+        }),
+        // Non-score answer (`type: "noul"`) for m_0
+        json!({
+            "model": "liquid/d1.3-ultra",
+            "answers": {
+                "m_0": { "type": "noul", "noul": 0.9 },
+                "m_1": { "type": "score", "score": 0.2 },
+                "m_2": { "type": "score", "score": 0.1 },
+                "pb_0": { "type": "score", "score": 0.1 },
+                "pb_1": { "type": "score", "score": 0.2 },
+                "pb_2": { "type": "score", "score": 2.7 },
+                "elevated_safety_risk": { "type": "noul", "noul": 0.05 },
+                "requires_winvm": { "type": "noul", "noul": 0.05 }
+            }
+        }),
+    ];
+
+    for reply_json in cases {
+        let server =
+            MockHttpServer::start(1, move |_idx, _req| MockReply::ok_json(reply_json.clone()));
+        let client = Client::new(Config::default())
+            .expect("client")
+            .with_endpoints(
+                server.url("/api/alpha/decisions"),
+                server.url("/unused-gemini"),
+            )
+            .with_api_key(Provider::OpenRouter, SecretString::new("sk-or-test-key"));
+
+        let res = batch_preflight(
+            &client,
+            &sample_boot_packet(),
+            "Implement Rust endpoint",
+            &BatchPreflightOptions {
+                role: Some("api-builder".to_owned()),
+                roles_path: Some(roles_path.clone()),
+                playbooks_dir: Some(pb_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("rerank fail-open ok");
+        let _ = server.finish();
+        assert!(res.ok);
+        assert!(res.fallback_used);
+        assert_eq!(res.rerank.stats.dropped, 0);
+        assert!(res.error.is_some());
+    }
 }
 
 fn run_cli(

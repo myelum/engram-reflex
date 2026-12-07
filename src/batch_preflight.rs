@@ -37,6 +37,7 @@ use crate::route_offline::{
     ClampContext, RolesCatalog, clamp_tier_upward, detect_deterministic_risk_flags,
     score_playbooks_offline, select_mcp_profile,
 };
+use crate::secret::scrub_home_paths;
 use crate::types::DecisionResponse;
 
 /// Execute batched boot rerank + spawn-time route in a single OpenRouter call (or offline).
@@ -47,6 +48,17 @@ pub fn batch_preflight(
     opts: &BatchPreflightOptions,
 ) -> Result<BatchPreflightResult, String> {
     let started = Instant::now();
+    batch_preflight_inner(client, boot_json, brief, opts, started)
+        .map_err(|err| scrub_home_paths(&err))
+}
+
+fn batch_preflight_inner(
+    client: &Client,
+    boot_json: &Value,
+    brief: &str,
+    opts: &BatchPreflightOptions,
+    started: Instant,
+) -> Result<BatchPreflightResult, String> {
     validate_inputs(brief, opts)?;
     let loaded_pb =
         load_playbooks_checked(opts.manifest_path.as_deref(), opts.playbooks_dir.as_deref())?;
@@ -68,6 +80,19 @@ pub fn batch_preflight(
 
 /// Execute batched preflight using pre-loaded playbook and role catalogs.
 pub fn batch_preflight_with_catalogs(
+    client: &Client,
+    boot_json: &Value,
+    brief: &str,
+    playbooks: &[PlaybookSpec],
+    roles: &RolesCatalog,
+    opts: &BatchPreflightOptions,
+    started: Instant,
+) -> Result<BatchPreflightResult, String> {
+    batch_preflight_with_catalogs_inner(client, boot_json, brief, playbooks, roles, opts, started)
+        .map_err(|err| scrub_home_paths(&err))
+}
+
+fn batch_preflight_with_catalogs_inner(
     client: &Client,
     boot_json: &Value,
     brief: &str,
@@ -181,13 +206,7 @@ fn execute_online_batch(mut ctx: BatchCtx<'_>) -> Result<BatchPreflightResult, S
         deadline,
     );
     let resp = outcome.response;
-    let http_requests = if resp.offline {
-        0
-    } else if outcome.failover_used {
-        2
-    } else {
-        1
-    };
+    let http_requests = outcome.attempts;
 
     if !resp.ok {
         let err_msg = resp
@@ -232,7 +251,7 @@ fn execute_online_batch(mut ctx: BatchCtx<'_>) -> Result<BatchPreflightResult, S
     };
 
     let route = build_route_section(&ctx, route_scores)?;
-    let error = (!errors.is_empty()).then(|| errors.join("; "));
+    let error = (!errors.is_empty()).then(|| scrub_home_paths(&errors.join("; ")));
     Ok(BatchPreflightResult {
         ok: true,
         schema: BATCH_PREFLIGHT_SCHEMA.to_owned(),
@@ -274,7 +293,7 @@ fn finalize_offline(
         http_requests,
         rerank,
         route,
-        error,
+        error: error.map(|msg| scrub_home_paths(&msg)),
     })
 }
 
@@ -296,6 +315,11 @@ fn apply_rerank_answers(
             .answers
             .get(&qid)
             .ok_or_else(|| format!("incomplete batch rerank: missing answer {qid}"))?;
+        if ans.kind != "score" {
+            return Err(format!(
+                "invalid batch rerank: {qid} unexpected answer type"
+            ));
+        }
         let Some(score) = ans.as_score() else {
             return Err(format!("invalid batch rerank: {qid} missing numeric score"));
         };
@@ -391,4 +415,68 @@ fn build_route_section(
 
 fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::config::{Config, Provider};
+    use crate::types::{Answer, AnswerValue};
+
+    #[test]
+    fn apply_rerank_answers_rejects_nan_score_and_mismatched_kind() {
+        let client = Client::new(Config::default()).expect("client");
+        let boot = json!({
+            "v": 1,
+            "ok": true,
+            "data": { "hot": [{ "id": "DEC-1", "text": "hello", "heat": 500 }] }
+        });
+        let roles = RolesCatalog::absent();
+        let opts = BatchPreflightOptions::default();
+        let ctx = BatchCtx {
+            client: &client,
+            boot_json: &boot,
+            protected: Vec::new(),
+            candidates: vec![boot["data"]["hot"][0].clone()],
+            brief: "Fix bug",
+            playbooks: &[],
+            roles: &roles,
+            opts: &opts,
+            risk_flags: BTreeSet::new(),
+            started: Instant::now(),
+        };
+
+        for (kind, score) in [("score", f64::NAN), ("noul", 2.0)] {
+            let mut answers = BTreeMap::new();
+            answers.insert(
+                "m_0".to_owned(),
+                Answer {
+                    kind: kind.to_owned(),
+                    value: AnswerValue::Score(score),
+                    probabilities: BTreeMap::new(),
+                    confidence: 0.9,
+                    legend: None,
+                },
+            );
+            let resp = DecisionResponse {
+                ok: true,
+                provider: Provider::OpenRouter,
+                model: "liquid/d1.3-ultra".to_owned(),
+                latency_ms: 1,
+                cost_usd: None,
+                input_tokens: None,
+                answers,
+                error: None,
+                offline: false,
+            };
+            assert!(
+                apply_rerank_answers(&ctx, &resp).is_err(),
+                "must reject kind={kind} score={score}"
+            );
+        }
+    }
 }
