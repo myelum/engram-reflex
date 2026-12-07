@@ -232,6 +232,29 @@ fn collect_command_input_paths(command: &Commands) -> Vec<PathBuf> {
                 paths.push(expand_tilde_path(r));
             }
         }
+        Commands::BatchPreflight(args) => {
+            if let Some(b) = &args.boot_json
+                && b != "-"
+            {
+                paths.push(expand_tilde(b));
+            }
+            push_at_file(&mut paths, args.brief.as_deref());
+            for raw_path in &args.paths {
+                paths.push(expand_tilde(raw_path));
+            }
+            if let Some(r) = &args.roles {
+                paths.push(expand_tilde_path(r));
+            }
+            if let Some(d) = &args.playbooks_dir {
+                paths.push(expand_tilde_path(d));
+            }
+            if let Some(m) = &args.manifest {
+                paths.push(expand_tilde_path(m));
+            }
+        }
+        Commands::VisualCheck(args) => {
+            paths.push(expand_tilde_path(&args.image));
+        }
     }
     paths
 }

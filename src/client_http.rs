@@ -8,9 +8,78 @@ use crate::config::Provider;
 use crate::egress::{DECIDE_CUSTOM_API_KEY_ENV, is_custom_gateway_url};
 use crate::secret::{SecretString, load_api_key, redact_secrets};
 use crate::types::{DecisionResponse, Question};
-use crate::wire::{GeminiPayload, OpenRouterPayload, WireInput, format_http_error_diagnostic};
+use crate::wire::{
+    GeminiPayload, OpenRouterPayload, WireInput, format_http_error_diagnostic, parse_success,
+};
 
 const USER_AGENT: &str = "decide-cli/1.0";
+
+/// Outcome of a single Decisions API dispatch attempt with exact transport dial tracking.
+pub(crate) struct AttemptOutcome {
+    pub(crate) response: DecisionResponse,
+    pub(crate) http_status: Option<u16>,
+    pub(crate) transport_retryable: bool,
+    pub(crate) dialed: bool,
+}
+
+/// Internal error classification distinguishing pre-dial errors from post-dial HTTP/transport errors.
+pub(crate) enum ExecuteErr {
+    Http {
+        status: u16,
+        message: String,
+    },
+    Transport {
+        retryable: bool,
+        dialed: bool,
+        message: String,
+    },
+    Other {
+        dialed: bool,
+        message: String,
+    },
+}
+
+/// Build a zero-dial offline `AttemptOutcome`.
+pub(crate) fn offline_attempt(
+    provider: Provider,
+    model: String,
+    started: Instant,
+    reason: String,
+) -> AttemptOutcome {
+    AttemptOutcome {
+        response: offline_response(provider, model, elapsed_millis(started), reason),
+        http_status: None,
+        transport_retryable: false,
+        dialed: false,
+    }
+}
+
+/// Convert an `ExecuteErr` into a secret-redacted `AttemptOutcome` preserving dial status.
+pub(crate) fn error_attempt(
+    provider: Provider,
+    model: String,
+    started: Instant,
+    err: ExecuteErr,
+    loaded_secrets: &[SecretString],
+) -> AttemptOutcome {
+    let elapsed_ms = elapsed_millis(started);
+    let refs: Vec<&SecretString> = loaded_secrets.iter().collect();
+    let (http_status, transport_retryable, dialed, raw_msg) = match err {
+        ExecuteErr::Http { status, message } => (Some(status), false, true, message),
+        ExecuteErr::Transport {
+            retryable,
+            dialed,
+            message,
+        } => (None, retryable, dialed, message),
+        ExecuteErr::Other { dialed, message } => (None, false, dialed, message),
+    };
+    AttemptOutcome {
+        response: error_response(provider, model, elapsed_ms, redact_secrets(&raw_msg, &refs)),
+        http_status,
+        transport_retryable,
+        dialed,
+    }
+}
 
 /// Outcome of an OpenRouter `/api/v1/chat/completions` HTTP call with parsed payload.
 ///
@@ -124,6 +193,50 @@ pub(crate) fn post_json(
         .read_to_vec()
         .map_err(format_transport_error)?;
     Ok((status, bytes))
+}
+
+/// Dispatch a prepared `ProviderCall` bounded by `deadline`, distinguishing pre-dial
+/// deadline expiration (`dialed: false`) from post-dial HTTP/transport/parse outcomes.
+pub(crate) fn send_decision_call(
+    agent: &ureq::Agent,
+    call: &ProviderCall<'_>,
+    provider: Provider,
+    model: &str,
+    deadline: Option<Instant>,
+    timeout_ms: u64,
+    started: Instant,
+) -> Result<DecisionResponse, ExecuteErr> {
+    let timeout =
+        remaining_before_deadline(deadline, timeout_ms).map_err(|(retryable, message)| {
+            ExecuteErr::Transport {
+                retryable,
+                dialed: false,
+                message,
+            }
+        })?;
+    let (status, raw_bytes) = post_json(
+        agent,
+        call.url,
+        (call.auth_header_name, &call.auth_header_value),
+        &call.body,
+        timeout,
+    )
+    .map_err(|(retryable, message)| ExecuteErr::Transport {
+        retryable,
+        dialed: true,
+        message,
+    })?;
+    let elapsed_ms = elapsed_millis(started);
+    if !(200..300).contains(&status) {
+        return Err(ExecuteErr::Http {
+            status,
+            message: format_http_error_diagnostic(status),
+        });
+    }
+    parse_success(provider, model, elapsed_ms, &raw_bytes).map_err(|message| ExecuteErr::Other {
+        dialed: true,
+        message,
+    })
 }
 
 /// Compute remaining time before `deadline` capped by `timeout_ms`, returning a retryable
