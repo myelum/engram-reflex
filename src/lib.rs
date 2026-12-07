@@ -6,6 +6,8 @@
 //! `review_risk`, `check_ui`) so host binaries like `engram` or `agent-hooks` can
 //! embed calibrated System-1 routing directly without subprocess overhead.
 
+pub mod batch_preflight;
+pub mod batch_preflight_types;
 mod cargo_ffi_rules;
 mod cargo_ffi_scan;
 pub mod client;
@@ -36,9 +38,15 @@ mod sha256;
 mod toml_scan;
 pub mod types;
 mod unicode_xid;
+pub mod visual_check;
 mod wire;
 pub mod workflows;
 
+pub use batch_preflight::{
+    BATCH_PREFLIGHT_SCHEMA, BatchPreflightOptions, BatchPreflightResult, BatchRerankSection,
+    BatchRerankStats, BatchRouteSection, DEFAULT_BATCH_RERANK_MIN_SCORE, DEFAULT_BATCH_TIMEOUT_MS,
+    DEFAULT_BATCH_TOP_K, batch_preflight, batch_preflight_with_catalogs,
+};
 pub use client::{Client, FailoverDecision, GEMINI_URL, OPENROUTER_URL};
 pub use config::{
     Config, DECIDE_BASE_URL_ENV, DECIDE_OFFLINE_ENV, DEFAULT_CONFIG_PATH, DEFAULT_SECRETS_FILE,
@@ -84,6 +92,11 @@ pub use route_offline::{
 pub use secret::{SecretString, expand_tilde, expand_tilde_with_env, load_api_key, redact_secrets};
 pub use types::{
     Answer, AnswerValue, DecisionRequest, DecisionResponse, Question, normalize_questions,
+};
+pub use visual_check::{
+    DEFAULT_VISUAL_CHECK_THRESHOLD, DEFAULT_VISUAL_CHECK_TIMEOUT_MS, DEFAULT_VISUAL_CHECKS,
+    VISUAL_CHECK_MODEL, VISUAL_CHECK_SCHEMA, VisualCheckDetail, VisualCheckError,
+    VisualCheckOptions, VisualCheckResult, visual_check,
 };
 pub use workflows::{
     CheckUiResponse, MAX_DIFF_CHARS, ReviewRiskResponse, WorkflowOptions, check_ui, review_risk,

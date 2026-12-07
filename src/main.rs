@@ -4,6 +4,7 @@
 mod cli;
 mod cli_io;
 mod cli_v2;
+mod cli_v21;
 
 use std::process::ExitCode;
 

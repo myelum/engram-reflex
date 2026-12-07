@@ -127,4 +127,48 @@ fn detects_no_egress_sentinel_from_root_and_repo_flags() {
     .expect("parse rev");
     let found_rev = detect_command_no_egress_sentinel(&rev.command).expect("sentinel via --repo");
     assert!(found_rev.ends_with(".engram/no-egress"));
+
+    let bp = Cli::try_parse_from([
+        "decide",
+        "batch-preflight",
+        "--boot-json",
+        nested.join("boot.json").to_str().expect("utf8"),
+        "--brief",
+        "Check",
+        "--path",
+        nested.join("lib.rs").to_str().expect("utf8"),
+        "--min-hot",
+        "3",
+        "--min-score",
+        "1.2",
+        "--timeout-ms",
+        "600",
+        "--compact",
+        "--offline",
+    ])
+    .expect("parse batch-preflight");
+    assert!(bp.offline && bp.compact);
+    let found_bp =
+        detect_command_no_egress_sentinel(&bp.command).expect("sentinel via batch-preflight");
+    assert!(found_bp.ends_with(".engram/no-egress"));
+
+    let vc = Cli::try_parse_from([
+        "decide",
+        "visual-check",
+        "--image",
+        nested.join("ui.png").to_str().expect("utf8"),
+        "--check",
+        "header=Clipped header?",
+        "--threshold",
+        "0.6",
+        "--timeout-ms",
+        "800",
+        "--compact",
+        "--offline",
+    ])
+    .expect("parse visual-check");
+    assert!(vc.offline && vc.compact);
+    let found_vc =
+        detect_command_no_egress_sentinel(&vc.command).expect("sentinel via visual-check");
+    assert!(found_vc.ends_with(".engram/no-egress"));
 }
