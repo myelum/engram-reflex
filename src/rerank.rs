@@ -1,6 +1,7 @@
 //! Batched fail-open reranking for Engram boot packets.
 
 use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,6 +9,9 @@ use serde_json::Value;
 use crate::client::Client;
 use crate::config::Provider;
 use crate::envelope::{is_protected_memory, replace_hot_items, validate_engram_envelope};
+use crate::param_profiles::{
+    DECIDE_RERANK_MODEL_ENV, DEFAULT_RERANK_FALLBACK_MODEL, resolve_env_model_with,
+};
 use crate::types::{DecisionRequest, DecisionResponse, Question};
 use crate::workflows::{WorkflowOptions, truncate_chars_owned};
 
@@ -105,19 +109,13 @@ pub fn rerank_engram(
     min_score: f64,
     opts: &WorkflowOptions,
 ) -> Result<RerankResult, String> {
+    let started = Instant::now();
     if task.trim().is_empty() {
         return Err("task must be a non-empty string".to_owned());
     }
-    let hot_items = validate_engram_envelope(boot_json)?;
-    let mut protected = Vec::new();
-    let mut candidates = Vec::new();
-    for item in hot_items {
-        if is_protected_memory(&item) {
-            protected.push(item);
-        } else {
-            candidates.push(item);
-        }
-    }
+    let (protected, candidates): (Vec<Value>, Vec<Value>) = validate_engram_envelope(boot_json)?
+        .into_iter()
+        .partition(is_protected_memory);
     if !opts.dry_run && protected.len() > top_k {
         eprintln!(
             "engram-reflex: warning: {} protected memories (pinned/invariant/security/data-safety) exceed top_k budget ({}); retaining all protected memories",
@@ -125,11 +123,12 @@ pub fn rerank_engram(
             top_k
         );
     }
-    if !opts.dry_run && (client.is_offline() || opts.offline) {
-        let reason = client
-            .offline_reason()
-            .unwrap_or("offline mode enabled (zero-egress)")
-            .to_owned();
+    if !opts.dry_run
+        && let Some(error) = client.effective_offline_reason().or_else(|| {
+            opts.offline
+                .then(|| "offline mode enabled (zero-egress)".to_owned())
+        })
+    {
         return Ok(build_rerank_fallback(
             boot_json,
             FallbackContext {
@@ -137,7 +136,7 @@ pub fn rerank_engram(
                 candidates_count: candidates.len(),
                 resp: None,
                 offline: true,
-                error: reason,
+                error,
             },
         ));
     }
@@ -146,50 +145,87 @@ pub fn rerank_engram(
     }
 
     let req = build_rerank_request(task, &candidates, opts);
+    let primary_model = resolve_env_model_with(
+        opts.model.as_deref(),
+        DECIDE_RERANK_MODEL_ENV,
+        &client.config().default_text_model,
+        |name| std::env::var(name).ok(),
+    );
     if opts.dry_run {
-        let (provider, model) = client.resolve_route(&req);
-        return Ok(RerankResult::DryRun {
-            ok: true,
-            dry_run: true,
-            provider,
-            model,
-            stats: RerankDryRunStats {
-                total_hot: protected.len() + candidates.len(),
-                pinned: protected.len(),
-                candidates: candidates.len(),
-                question_count: req.questions.len(),
-                state_bytes: req.text.len(),
-                fallback_used: false,
-            },
-        });
+        return Ok(dry_run_preview(
+            client,
+            &req,
+            primary_model,
+            protected.len(),
+            candidates.len(),
+        ));
     }
 
-    let resp = client.decide(&req);
-    if !resp.ok {
+    let budget_ms = opts.timeout_ms.unwrap_or(client.config().timeout_ms);
+    let deadline = started + Duration::from_millis(budget_ms);
+    let out = client.decide_with_failover_deadline(
+        &req,
+        &primary_model,
+        DEFAULT_RERANK_FALLBACK_MODEL,
+        deadline,
+    );
+    if !out.response.ok {
+        let error = out
+            .response
+            .error
+            .clone()
+            .unwrap_or_else(|| "rerank decision failed".to_owned());
         return Ok(build_rerank_fallback(
             boot_json,
             FallbackContext {
                 pinned_count: protected.len(),
                 candidates_count: candidates.len(),
-                resp: Some(&resp),
-                offline: resp.offline,
-                error: resp
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "rerank decision failed".to_owned()),
+                resp: Some(&out.response),
+                offline: out.response.offline,
+                error,
             },
         ));
     }
-    select_and_pack_rerank(boot_json, &protected, &candidates, &resp, top_k, min_score)
+    select_and_pack_rerank(
+        boot_json,
+        &protected,
+        &candidates,
+        &out.response,
+        top_k,
+        min_score,
+        out.failover_used,
+    )
 }
 
-fn format_memory_line(idx: usize, item: &Value) -> String {
-    let mem_id = item
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("idx-{idx}"));
-    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("note");
+fn dry_run_preview(
+    client: &Client,
+    req: &DecisionRequest,
+    primary_model: String,
+    pinned: usize,
+    candidates: usize,
+) -> RerankResult {
+    let mut preview = req.clone();
+    if preview.model.is_none() {
+        preview.model = Some(primary_model);
+    }
+    let (provider, model) = client.resolve_route(&preview);
+    RerankResult::DryRun {
+        ok: true,
+        dry_run: true,
+        provider,
+        model,
+        stats: RerankDryRunStats {
+            total_hot: pinned + candidates,
+            pinned,
+            candidates,
+            question_count: req.questions.len(),
+            state_bytes: req.text.len(),
+            fallback_used: false,
+        },
+    }
+}
+
+fn format_memory_line(idx: usize, mem_id: &str, kind: &str, item: &Value) -> String {
     let title = item
         .get("title")
         .and_then(Value::as_str)
@@ -198,15 +234,11 @@ fn format_memory_line(idx: usize, item: &Value) -> String {
     let raw_text = item.get("text").and_then(Value::as_str).unwrap_or("");
     let collapsed = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
     let (snippet, was_cut) = truncate_chars_owned(&collapsed, MAX_MEMORY_SNIPPET_CHARS);
-    let text = if was_cut {
-        format!("{snippet}...")
-    } else {
-        snippet
-    };
+    let ellipsis = if was_cut { "..." } else { "" };
     if title.is_empty() {
-        format!("[m_{idx}] id={mem_id} kind={kind} | {text}")
+        format!("[m_{idx}] id={mem_id} kind={kind} | {snippet}{ellipsis}")
     } else {
-        format!("[m_{idx}] id={mem_id} kind={kind} title={title} | {text}")
+        format!("[m_{idx}] id={mem_id} kind={kind} title={title} | {snippet}{ellipsis}")
     }
 }
 
@@ -222,13 +254,13 @@ fn build_rerank_request(
 
     let mut questions = BTreeMap::new();
     for (idx, item) in candidates.iter().enumerate() {
-        lines.push(format_memory_line(idx, item));
         let mem_id = item
             .get("id")
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| format!("idx-{idx}"));
         let kind = item.get("kind").and_then(Value::as_str).unwrap_or("note");
+        lines.push(format_memory_line(idx, &mem_id, kind, item));
         questions.insert(
             format!("m_{idx}"),
             Question::score(
@@ -299,32 +331,23 @@ fn build_rerank_fallback(boot_json: &Value, ctx: FallbackContext<'_>) -> RerankR
 }
 
 fn empty_rerank_result(boot_json: &Value, pinned_count: usize) -> RerankResult {
-    let bytes_total = compact_byte_len(boot_json);
-    RerankResult::Filtered {
-        ok: true,
-        packet: boot_json.clone(),
-        stats: RerankStats {
-            total_hot: pinned_count,
-            pinned: pinned_count,
-            candidates: 0,
-            kept: pinned_count,
-            kept_candidates: 0,
-            dropped: 0,
-            bytes_before: bytes_total,
-            bytes_after: bytes_total,
-            est_tokens_saved: 0,
-            latency_ms: 0,
-            cost_usd: Some(0.0),
-            input_tokens: Some(0),
-            provider: None,
-            model: None,
-            fallback_used: false,
+    let mut res = build_rerank_fallback(
+        boot_json,
+        FallbackContext {
+            pinned_count,
+            candidates_count: 0,
+            resp: None,
             offline: false,
-            error: None,
-            kept_scores: Some(Vec::new()),
-            dropped_scores: Some(Vec::new()),
+            error: String::new(),
         },
+    );
+    if let RerankResult::Filtered { ref mut stats, .. } = res {
+        stats.fallback_used = false;
+        stats.error = None;
+        stats.kept_scores = Some(Vec::new());
+        stats.dropped_scores = Some(Vec::new());
     }
+    res
 }
 
 fn select_and_pack_rerank(
@@ -334,6 +357,7 @@ fn select_and_pack_rerank(
     resp: &DecisionResponse,
     top_k: usize,
     min_score: f64,
+    failover_used: bool,
 ) -> Result<RerankResult, String> {
     let mut scored: Vec<(f64, f64, usize, &Value)> = Vec::with_capacity(candidates.len());
     for (idx, item) in candidates.iter().enumerate() {
@@ -354,10 +378,10 @@ fn select_and_pack_rerank(
         scored.push((score, heat, idx, item));
     }
 
-    let mut eligible: Vec<(f64, f64, usize, &Value)> = scored
+    let mut eligible: Vec<_> = scored
         .iter()
         .copied()
-        .filter(|row| row.0 >= min_score)
+        .filter(|r| r.0 >= min_score)
         .collect();
     eligible.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
@@ -366,11 +390,11 @@ fn select_and_pack_rerank(
     });
     eligible.truncate(top_k);
 
-    let kept_indices: HashSet<usize> = eligible.iter().map(|row| row.2).collect();
-    let dropped_entries: Vec<(f64, f64, usize, &Value)> = scored
+    let kept_indices: HashSet<usize> = eligible.iter().map(|r| r.2).collect();
+    let dropped_entries: Vec<_> = scored
         .iter()
         .copied()
-        .filter(|row| !kept_indices.contains(&row.2))
+        .filter(|r| !kept_indices.contains(&r.2))
         .collect();
 
     let mut filtered_packet = boot_json.clone();
@@ -412,7 +436,7 @@ fn select_and_pack_rerank(
             input_tokens: resp.input_tokens,
             provider: Some(resp.provider),
             model: Some(resp.model.clone()),
-            fallback_used: false,
+            fallback_used: failover_used,
             offline: false,
             error: None,
             kept_scores: Some(eligible.iter().map(to_mem_score).collect()),

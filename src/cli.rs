@@ -6,14 +6,16 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
-use engram_reflex::secret::expand_tilde;
 use engram_reflex::{
-    Client, Config, DecisionRequest, Provider, Question, WorkflowOptions, check_ui,
-    find_no_egress_sentinel, offline_env_reason_with_env, rerank_engram, review_risk,
+    Client, Config, DECIDE_ALLOW_CUSTOM_BASE_URL_ENV, DecisionRequest, Provider, Question,
+    WorkflowOptions, check_ui, offline_env_reason_with_env, rerank_engram, review_risk,
     triage_memory,
 };
 
 use crate::cli_io::{load_boot_packet, load_diff_input, read_text_arg};
+use crate::cli_v2::{
+    ExtractCmdArgs, RouteCmdArgs, check_command_no_egress, run_extract, run_route,
+};
 
 /// Lean System-1 calibrated decision CLI (OpenRouter + Gemini Decisions API).
 #[derive(Debug, Parser)]
@@ -33,6 +35,10 @@ pub struct Cli {
     /// Disable all outbound HTTP requests (zero-egress mode)
     #[arg(long, global = true)]
     pub offline: bool,
+
+    /// Explicitly opt into a custom DECIDE_BASE_URL gateway (uses DECIDE_CUSTOM_API_KEY)
+    #[arg(long, global = true)]
+    pub allow_custom_base_url: bool,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -195,6 +201,12 @@ pub enum Commands {
         #[command(flatten)]
         route: RouteArgs,
     },
+
+    /// Extract strict JSON (failure.v1 or pr.v1) via OpenRouter ZDR or offline Rust fallback
+    Extract(ExtractCmdArgs),
+
+    /// Spawn-time playbook (0..2), MCP profile, and tier router clamped by roles.json
+    Route(RouteCmdArgs),
 }
 
 /// Run the parsed CLI against an optional pre-constructed `Client`.
@@ -214,7 +226,13 @@ pub fn execute_cli(cli: &Cli, injected_client: Option<&Client>) -> Result<(Value
             }
         }
         None => {
-            let cfg = Config::load(cli.config.as_deref())?;
+            let allow_custom = cli.allow_custom_base_url;
+            let cfg = Config::load_with_env(cli.config.as_deref(), |name| {
+                if allow_custom && name == DECIDE_ALLOW_CUSTOM_BASE_URL_ENV {
+                    return Some("1".to_owned());
+                }
+                std::env::var(name).ok()
+            })?;
             let cfg_offline = cfg.offline;
             let mut created = Client::new(cfg)?;
             if let Some(reason) = resolve_offline_reason(cli, cfg_offline) {
@@ -237,11 +255,8 @@ fn resolve_offline_reason(cli: &Cli, config_offline: bool) -> Option<String> {
     if let Some(reason) = offline_env_reason_with_env(|name| std::env::var(name).ok()) {
         return Some(reason);
     }
-    if let Some(sentinel) = detect_command_no_egress_sentinel(&cli.command) {
-        return Some(format!(
-            "offline mode: zero-egress sentinel found at {}",
-            sentinel.display()
-        ));
+    if let Some(reason) = check_command_no_egress(&cli.command).offline_reason() {
+        return Some(reason);
     }
     if config_offline {
         return Some("offline mode enabled via config".to_owned());
@@ -249,29 +264,9 @@ fn resolve_offline_reason(cli: &Cli, config_offline: bool) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn detect_command_no_egress_sentinel(command: &Commands) -> Option<PathBuf> {
-    match command {
-        Commands::RerankEngram {
-            root: Some(root_spec),
-            ..
-        } => {
-            if let Some(found) = find_no_egress_sentinel(&expand_tilde(root_spec)) {
-                return Some(found);
-            }
-        }
-        Commands::ReviewRisk {
-            repo: Some(repo_spec),
-            ..
-        } => {
-            if let Some(found) = find_no_egress_sentinel(&expand_tilde(repo_spec)) {
-                return Some(found);
-            }
-        }
-        _ => {}
-    }
-    std::env::current_dir()
-        .ok()
-        .and_then(|cwd| find_no_egress_sentinel(&cwd))
+    check_command_no_egress(command).triggered_path()
 }
 
 fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
@@ -349,6 +344,8 @@ fn dispatch(command: &Commands, client: &Client) -> Result<Value, String> {
             let opts = route.to_workflow_options(false);
             to_json_value(check_ui(client, image, checks_ref, &opts)?)
         }
+        Commands::Extract(args) => run_extract(args, client),
+        Commands::Route(args) => run_route(args, client),
     }
 }
 
@@ -432,136 +429,5 @@ fn build_ask_questions(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_kv_and_list_question_flags() {
-        let (qid, prompt) = parse_kv_flag("urgent=Is this urgent?", "--noul").expect("noul");
-        assert_eq!(qid, "urgent");
-        assert_eq!(prompt, "Is this urgent?");
-        assert!(parse_kv_flag("missing_equals", "--noul").is_err());
-
-        let (cqid, opts, cprompt) =
-            parse_list_question("team=infra, billing:Which team?", "--choice").expect("choice");
-        assert_eq!(cqid, "team");
-        assert_eq!(opts, vec!["infra", "billing"]);
-        assert_eq!(cprompt, "Which team?");
-        assert!(parse_list_question("team=onlyone:Which team?", "--choice").is_err());
-    }
-
-    #[test]
-    fn builds_ask_questions_combining_json_and_shorthand_flags() {
-        let raw_json = r#"{"q0":{"type":"noul","instructions":"Base?"}}"#;
-        let questions = build_ask_questions(
-            Some(raw_json),
-            &["q1=Flag noul?".to_owned()],
-            &["q2=a,b:Choose?".to_owned()],
-            &["q3=low,high:Rate?".to_owned()],
-        )
-        .expect("questions");
-        assert_eq!(questions.len(), 4);
-        assert!(matches!(questions["q0"], Question::Noul { .. }));
-        assert!(matches!(questions["q1"], Question::Noul { .. }));
-        assert!(matches!(questions["q2"], Question::Choice { .. }));
-        assert!(matches!(questions["q3"], Question::Score { .. }));
-    }
-
-    #[test]
-    fn cli_parses_all_subcommands_and_flags() {
-        let ask = Cli::try_parse_from([
-            "decide",
-            "--compact",
-            "ask",
-            "--input",
-            "hello",
-            "--noul",
-            "ok=Is ok?",
-            "--choice",
-            "cat=rust,web:Domain?",
-            "--score",
-            "lvl=low,high:Impact?",
-            "--provider",
-            "openrouter",
-            "--model",
-            "perplexity/pplx-decider-v1.3:free",
-        ])
-        .expect("parse ask");
-        assert!(ask.compact);
-        assert!(matches!(ask.command, Commands::Ask { .. }));
-
-        let rr = Cli::try_parse_from([
-            "decide",
-            "rerank-engram",
-            "--root",
-            "/tmp/repo",
-            "--task",
-            "Fix bug",
-            "--max-tokens",
-            "4096",
-            "--top-k",
-            "5",
-            "--min-score",
-            "1.5",
-            "--packet-only",
-        ])
-        .expect("parse rerank");
-        assert!(matches!(rr.command, Commands::RerankEngram { .. }));
-
-        let ui = Cli::try_parse_from([
-            "decide",
-            "check-ui",
-            "--image",
-            "/tmp/shot.png",
-            "--check",
-            "header=Has header?",
-        ])
-        .expect("parse check-ui");
-        assert!(matches!(ui.command, Commands::CheckUi { .. }));
-
-        let offline = Cli::try_parse_from([
-            "decide",
-            "--offline",
-            "rerank-engram",
-            "--boot-json",
-            "-",
-            "--task",
-            "Fix bug",
-        ])
-        .expect("parse offline");
-        assert!(offline.offline);
-    }
-
-    #[test]
-    fn detects_no_egress_sentinel_from_root_and_repo_flags() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        std::fs::create_dir_all(tmp.path().join(".git")).expect("git");
-        std::fs::create_dir_all(tmp.path().join(".engram")).expect("engram dir");
-        std::fs::write(tmp.path().join(".engram/no-egress"), "").expect("sentinel");
-        let nested = tmp.path().join("crates/core");
-        std::fs::create_dir_all(&nested).expect("nested");
-
-        let rr = Cli::try_parse_from([
-            "decide",
-            "rerank-engram",
-            "--root",
-            nested.to_str().expect("utf8"),
-            "--task",
-            "Check",
-        ])
-        .expect("parse rr");
-        let found = detect_command_no_egress_sentinel(&rr.command).expect("sentinel via --root");
-        assert!(found.ends_with(".engram/no-egress"));
-
-        let rev = Cli::try_parse_from([
-            "decide",
-            "review-risk",
-            "--repo",
-            nested.to_str().expect("utf8"),
-        ])
-        .expect("parse rev");
-        let found_rev =
-            detect_command_no_egress_sentinel(&rev.command).expect("sentinel via --repo");
-        assert!(found_rev.ends_with(".engram/no-egress"));
-    }
-}
+#[path = "cli_tests.rs"]
+mod tests;

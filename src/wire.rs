@@ -9,7 +9,16 @@ use crate::config::Provider;
 use crate::media::{ContentBlock, build_media_block};
 use crate::types::{Answer, AnswerValue, DecisionRequest, DecisionResponse, Question};
 
-const MAX_ERROR_SNIPPET_CHARS: usize = 300;
+const KNOWN_BLOCK_REASONS: [&str; 8] = [
+    "SAFETY",
+    "OTHER",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "IMAGE_SAFETY",
+    "RECITATION",
+    "SPII",
+    "MALFORMED_FUNCTION_CALL",
+];
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -51,31 +60,22 @@ pub(crate) fn build_input_content(req: &DecisionRequest) -> Result<WireInput, St
     Ok(WireInput::Blocks(blocks))
 }
 
-pub(crate) fn extract_error_message(status: u16, raw_bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw_bytes);
-    let trimmed = text.trim();
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
-        && let Some(err_val) = map.get("error")
-    {
-        if let Some(msg) = err_val.get("message").and_then(Value::as_str)
-            && !msg.is_empty()
-        {
-            return format!(
-                "HTTP {status}: {}",
-                truncate_chars(msg, MAX_ERROR_SNIPPET_CHARS)
-            );
-        }
-        if let Some(msg) = err_val.as_str() {
-            return format!(
-                "HTTP {status}: {}",
-                truncate_chars(msg, MAX_ERROR_SNIPPET_CHARS)
-            );
-        }
-    }
-    format!(
-        "HTTP {status}: {}",
-        truncate_chars(trimmed, MAX_ERROR_SNIPPET_CHARS)
-    )
+/// Format a strictly static, allowlisted diagnostic category for an upstream non-2xx HTTP status.
+///
+/// Never includes provider response body text or interpolated numeric status codes so no
+/// upstream-controlled bytes or numbers leak into fallback diagnostics (P1-2 / P2-1).
+/// Numeric `status: u16` remains internal for retry/backoff decisions.
+pub(crate) fn format_http_error_diagnostic(status: u16) -> String {
+    let category = match status {
+        300..=399 => "provider returned unexpected redirect",
+        401 | 403 => "provider rejected credentials",
+        408 => "provider request timed out",
+        429 => "provider rate-limited",
+        400 | 402 | 404..=407 | 409..=428 | 430..=499 => "provider request rejected",
+        500..=599 => "provider server error",
+        _ => "provider returned error",
+    };
+    category.to_owned()
 }
 
 pub(crate) fn parse_success(
@@ -85,7 +85,7 @@ pub(crate) fn parse_success(
     raw_bytes: &[u8],
 ) -> Result<DecisionResponse, String> {
     let body: Value = serde_json::from_slice(raw_bytes)
-        .map_err(|err| format!("failed to parse provider response JSON: {err}"))?;
+        .map_err(|_| "provider returned invalid JSON response".to_owned())?;
     let Some(obj) = body.as_object() else {
         return Err("response payload is not a JSON object".to_owned());
     };
@@ -93,16 +93,10 @@ pub(crate) fn parse_success(
         && let Some(reason) = feedback.get("block_reason").and_then(Value::as_str)
         && !reason.is_empty()
     {
-        let detail = feedback
-            .get("block_reason_message")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let msg = if detail.is_empty() {
-            format!("input blocked ({reason})")
-        } else {
-            format!("input blocked ({reason}): {detail}")
-        };
-        return Err(msg);
+        if let Some(&known) = KNOWN_BLOCK_REASONS.iter().find(|&&r| r == reason) {
+            return Err(format!("input blocked ({known})"));
+        }
+        return Err("input blocked by provider".to_owned());
     }
     let Some(raw_answers) = obj.get("answers").and_then(Value::as_object) else {
         return Err("response contained no answers".to_owned());
@@ -154,7 +148,7 @@ fn normalize_answer(raw: &Value) -> Result<Answer, String> {
     match kind {
         "noul" => normalize_noul(obj),
         "choice" | "score" => normalize_choice_or_score(kind, obj),
-        other => Err(format!("unknown answer type: {other:?}")),
+        _ => Err("provider response contained unknown answer type".to_owned()),
     }
 }
 
@@ -163,6 +157,9 @@ fn normalize_noul(obj: &serde_json::Map<String, Value>) -> Result<Answer, String
         .get("noul")
         .and_then(Value::as_f64)
         .ok_or_else(|| "noul answer missing numeric 'noul' field".to_owned())?;
+    if !p_true.is_finite() || !(0.0..=1.0).contains(&p_true) {
+        return Err("provider returned invalid noul probability".to_owned());
+    }
     let p_false = (1.0 - p_true).clamp(0.0, 1.0);
     let confidence = obj
         .get("confidence")
@@ -200,6 +197,9 @@ fn normalize_choice_or_score(
             .get("score")
             .and_then(Value::as_f64)
             .ok_or_else(|| "score answer missing numeric 'score' field".to_owned())?;
+        if !score.is_finite() {
+            return Err("provider returned invalid decision score".to_owned());
+        }
         AnswerValue::Score(score)
     };
     let legend = if kind == "score" {
@@ -241,11 +241,4 @@ fn parse_legend(val: Option<&Value>) -> Option<BTreeMap<String, String>> {
         out.insert(k.clone(), text);
     }
     Some(out)
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> &str {
-    match text.char_indices().nth(max_chars) {
-        Some((idx, _)) => &text[..idx],
-        None => text,
-    }
 }

@@ -10,9 +10,6 @@ use crate::config::Provider;
 /// Allowed secret key names when reading an env file.
 const ALLOWED_SECRET_KEYS: [&str; 2] = ["OPENROUTER_API_KEY", "GEMINI_API_KEY"];
 
-/// Minimum secret length eligible for substring redaction.
-const MIN_REDACT_LEN: usize = 6;
-
 /// Opaque wrapper around a secret string whose `Debug` and `Display`
 /// implementations always emit `[REDACTED]`.
 #[derive(Clone, PartialEq, Eq)]
@@ -86,6 +83,17 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     expand_tilde_with_env(raw, |name| std::env::var(name).ok())
 }
 
+/// Losslessly expand a leading `~`, `~/`, or `~\` on a `&Path`, preserving non-UTF-8
+/// `OsStr` paths untouched without `.to_string_lossy()` mangling (P1-1).
+pub fn expand_tilde_path(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str()
+        && (s == "~" || s.starts_with("~/") || s.starts_with("~\\"))
+    {
+        return expand_tilde(s);
+    }
+    path.to_path_buf()
+}
+
 /// Returns true if the given path points at a forbidden `anthropic.env` file.
 pub fn is_forbidden_secrets_path(path: &Path) -> bool {
     path.file_name()
@@ -93,12 +101,12 @@ pub fn is_forbidden_secrets_path(path: &Path) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("anthropic.env"))
 }
 
-/// Scrub any loaded secret values from an error or diagnostic message.
+/// Scrub any loaded non-empty secret values from an error or diagnostic message.
 pub fn redact_secrets(text: &str, secrets: &[&SecretString]) -> String {
     let mut cleaned = text.to_owned();
     for secret in secrets {
         let raw = secret.expose();
-        if raw.len() >= MIN_REDACT_LEN {
+        if !raw.is_empty() {
             cleaned = cleaned.replace(raw, "[REDACTED]");
         }
     }

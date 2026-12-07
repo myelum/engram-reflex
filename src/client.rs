@@ -1,15 +1,19 @@
-//! Blocking HTTP Decisions API client for OpenRouter and Gemini Direct.
+//! Blocking HTTP Decisions API & OpenRouter ZDR Chat client.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, Provider};
-use crate::secret::{SecretString, load_api_key, redact_secrets};
-use crate::types::{DecisionRequest, DecisionResponse, Question, normalize_questions};
-use crate::wire::{
-    GeminiPayload, OpenRouterPayload, WireInput, build_input_content, extract_error_message,
-    parse_success,
+pub(crate) use crate::client_http::{ChatHttpOutcome, is_retryable_status};
+use crate::client_http::{
+    build_provider_call, elapsed_millis, error_response, offline_response, post_json,
+    remaining_before_deadline, resolve_api_key_for_url, send_openrouter_chat_parsed,
 };
+use crate::config::{Config, Provider, offline_env_reason_with_env};
+use crate::egress::{check_no_egress_sentinel, validate_base_url_with_policy};
+use crate::param_profiles::derive_chat_completions_url;
+use crate::secret::{SecretString, expand_tilde_path, redact_secrets};
+use crate::types::{DecisionRequest, DecisionResponse, normalize_questions};
+use crate::wire::{build_input_content, format_http_error_diagnostic, parse_success};
 
 /// OpenRouter Decisions API endpoint.
 pub const OPENROUTER_URL: &str = "https://openrouter.ai/api/alpha/decisions";
@@ -17,7 +21,24 @@ pub const OPENROUTER_URL: &str = "https://openrouter.ai/api/alpha/decisions";
 /// Gemini Direct Decisions API endpoint.
 pub const GEMINI_URL: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
 
-const USER_AGENT: &str = "decide-cli/1.0";
+/// Result of a failover-aware Decisions API call, preserving whether fallback succeeded.
+#[derive(Debug, Clone)]
+pub struct FailoverDecision {
+    pub response: DecisionResponse,
+    pub failover_used: bool,
+}
+
+struct AttemptOutcome {
+    response: DecisionResponse,
+    http_status: Option<u16>,
+    transport_retryable: bool,
+}
+
+enum ExecuteErr {
+    Http { status: u16, message: String },
+    Transport { retryable: bool, message: String },
+    Other(String),
+}
 
 /// Unified blocking Decisions API client supporting OpenRouter and Gemini Direct.
 #[derive(Debug, Clone)]
@@ -26,20 +47,14 @@ pub struct Client {
     agent: ureq::Agent,
     openrouter_url: String,
     gemini_url: String,
+    allow_custom_endpoints: bool,
     api_key_overrides: HashMap<Provider, SecretString>,
     offline: bool,
     offline_reason: Option<String>,
 }
 
-struct ProviderCall<'a> {
-    url: &'a str,
-    auth_header_name: &'static str,
-    auth_header_value: String,
-    body: Vec<u8>,
-}
-
 impl Client {
-    /// Create a validated client from configuration.
+    /// Create a validated client from configuration (automatic redirects disabled).
     pub fn new(config: Config) -> Result<Self, String> {
         config.validate()?;
         let openrouter_url = config
@@ -48,14 +63,12 @@ impl Client {
             .map(str::trim)
             .unwrap_or(OPENROUTER_URL)
             .to_owned();
+        let allow_custom_endpoints = config.allow_custom_base_url;
         let offline = config.offline;
-        let offline_reason = if offline {
-            Some("offline mode enabled (zero-egress)".to_owned())
-        } else {
-            None
-        };
+        let offline_reason = offline.then(|| "offline mode enabled (zero-egress)".to_owned());
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .max_redirects(0)
             .build()
             .into();
         Ok(Self {
@@ -63,6 +76,7 @@ impl Client {
             agent,
             openrouter_url,
             gemini_url: GEMINI_URL.to_owned(),
+            allow_custom_endpoints,
             api_key_overrides: HashMap::new(),
             offline,
             offline_reason,
@@ -74,7 +88,7 @@ impl Client {
         Self::new(Config::load(None)?)
     }
 
-    /// Override provider base URLs (useful for local loopback integration tests).
+    /// Override provider base URLs (explicit opt-in for local loopback integration tests).
     pub fn with_endpoints(
         mut self,
         openrouter_url: impl Into<String>,
@@ -82,6 +96,7 @@ impl Client {
     ) -> Self {
         self.openrouter_url = openrouter_url.into();
         self.gemini_url = gemini_url.into();
+        self.allow_custom_endpoints = true;
         self
     }
 
@@ -91,7 +106,10 @@ impl Client {
         self
     }
 
-    /// Enable or disable zero-egress offline mode on this client.
+    /// Enable or disable explicit offline mode on this client.
+    ///
+    /// Note: `with_offline(false)` never overrides an active `DECIDE_OFFLINE` /
+    /// `ENGRAM_RERANK_OFFLINE` environment flag or `.engram/no-egress` sentinel (P1-1).
     pub fn with_offline(mut self, offline: bool) -> Self {
         self.offline = offline;
         if offline && self.offline_reason.is_none() {
@@ -109,12 +127,45 @@ impl Client {
         self
     }
 
-    /// Return `true` when zero-egress offline mode is enabled on this client.
-    pub fn is_offline(&self) -> bool {
-        self.offline
+    /// Compute the effective zero-egress offline reason at dispatch time, enforcing
+    /// explicit client offline state, `DECIDE_OFFLINE`/`ENGRAM_RERANK_OFFLINE` env vars,
+    /// and the CWD `.engram/no-egress` sentinel (cannot be cleared by `with_offline(false)`).
+    pub fn effective_offline_reason(&self) -> Option<String> {
+        let cwd = std::env::current_dir();
+        self.effective_offline_reason_with(|name| std::env::var(name).ok(), cwd.as_deref().ok())
     }
 
-    /// Return the human-readable reason offline mode was enabled, if active.
+    /// Injectable variant of `effective_offline_reason` for deterministic library-boundary testing.
+    pub fn effective_offline_reason_with<F>(
+        &self,
+        env_lookup: F,
+        cwd: Option<&std::path::Path>,
+    ) -> Option<String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if self.offline {
+            return Some(
+                self.offline_reason
+                    .clone()
+                    .unwrap_or_else(|| "offline mode enabled (zero-egress)".to_owned()),
+            );
+        }
+        if let Some(reason) = offline_env_reason_with_env(env_lookup) {
+            return Some(reason);
+        }
+        match cwd {
+            Some(dir) => check_no_egress_sentinel(dir).offline_reason(),
+            None => Some("offline mode (fail-closed): failed to read current_dir".to_owned()),
+        }
+    }
+
+    /// Return `true` when zero-egress offline mode is active (client flag, env var, or sentinel).
+    pub fn is_offline(&self) -> bool {
+        self.effective_offline_reason().is_some()
+    }
+
+    /// Return the explicit offline reason configured on this client, if any.
     pub fn offline_reason(&self) -> Option<&str> {
         self.offline_reason.as_deref()
     }
@@ -122,6 +173,11 @@ impl Client {
     /// Return the configured OpenRouter / OpenAI-compatible Decisions endpoint URL.
     pub fn openrouter_url(&self) -> &str {
         &self.openrouter_url
+    }
+
+    /// Return the derived OpenRouter `/api/v1/chat/completions` URL for ZDR extraction.
+    pub fn chat_completions_url(&self) -> String {
+        derive_chat_completions_url(&self.openrouter_url)
     }
 
     /// Return the configured Gemini Decisions endpoint URL.
@@ -153,23 +209,164 @@ impl Client {
 
     /// Evaluate a `DecisionRequest` and return a normalized `DecisionResponse` (never panics).
     pub fn decide(&self, req: &DecisionRequest) -> DecisionResponse {
+        let timeout_ms = req.timeout_ms.unwrap_or(self.config.timeout_ms);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        self.decide_attempt(req, Some(deadline)).response
+    }
+
+    /// Evaluate a `DecisionRequest` with automatic failover bounded by a single shared deadline.
+    pub fn decide_with_failover_deadline(
+        &self,
+        req: &DecisionRequest,
+        primary_model: &str,
+        fallback_model: &str,
+        deadline: Instant,
+    ) -> FailoverDecision {
+        let mut primary_req = req.clone();
+        if primary_req.model.is_none() {
+            primary_req.model = Some(primary_model.to_owned());
+        }
+        let primary = self.decide_attempt(&primary_req, Some(deadline));
+        if primary.response.ok || primary.response.offline {
+            return FailoverDecision {
+                response: primary.response,
+                failover_used: false,
+            };
+        }
+
+        let retryable = is_retryable_status(primary.http_status) || primary.transport_retryable;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if req.model.is_some()
+            || fallback_model.trim().is_empty()
+            || primary.response.model == fallback_model
+            || !retryable
+            || remaining.is_zero()
+        {
+            return FailoverDecision {
+                response: primary.response,
+                failover_used: false,
+            };
+        }
+
+        let mut fallback_req = req.clone();
+        fallback_req.model = Some(fallback_model.to_owned());
+        let mut fallback = self.decide_attempt(&fallback_req, Some(deadline));
+        if fallback.response.ok {
+            return FailoverDecision {
+                response: fallback.response,
+                failover_used: true,
+            };
+        }
+        if let Some(primary_err) = &primary.response.error {
+            let fb_err = fallback
+                .response
+                .error
+                .as_deref()
+                .unwrap_or("unknown error");
+            fallback.response.error = Some(format!("{primary_err}; fallback failed: {fb_err}"));
+        }
+        FailoverDecision {
+            response: fallback.response,
+            failover_used: false,
+        }
+    }
+
+    /// Evaluate a `DecisionRequest` with automatic failover from `primary_model` to `fallback_model`.
+    pub fn decide_with_failover(
+        &self,
+        req: &DecisionRequest,
+        primary_model: &str,
+        fallback_model: &str,
+    ) -> DecisionResponse {
+        let timeout_ms = req.timeout_ms.unwrap_or(self.config.timeout_ms);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        self.decide_with_failover_deadline(req, primary_model, fallback_model, deadline)
+            .response
+    }
+
+    /// Send a raw JSON body to OpenRouter `/api/v1/chat/completions` bounded by `deadline`,
+    /// running `parser` while the loaded credential is still in scope so even HTTP-200
+    /// schema/parse errors are scrubbed before returning to the caller.
+    pub(crate) fn post_openrouter_chat_parsed<T, F>(
+        &self,
+        body: &[u8],
+        deadline: Instant,
+        parser: F,
+    ) -> Result<ChatHttpOutcome<T>, (bool, String)>
+    where
+        F: FnOnce(&[u8]) -> Result<T, String>,
+    {
+        if let Some(reason) = self.effective_offline_reason() {
+            return Err((false, reason));
+        }
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Err((true, "request timed out: deadline exhausted".to_owned()));
+        }
+        let url = self.chat_completions_url();
+        validate_base_url_with_policy(&url, self.allow_custom_endpoints)
+            .map_err(|err| (false, err))?;
+        let api_key = resolve_api_key_for_url(
+            &self.api_key_overrides,
+            &self.config.secrets_file,
+            Provider::OpenRouter,
+            &url,
+        )
+        .map_err(|err| (false, err))?;
+        send_openrouter_chat_parsed(&self.agent, &url, &api_key, body, deadline, parser)
+    }
+
+    fn decide_attempt(&self, req: &DecisionRequest, deadline: Option<Instant>) -> AttemptOutcome {
         let started = Instant::now();
         let (provider, model) = self.resolve_route(req);
-        if self.offline {
-            let reason = self
-                .offline_reason
-                .clone()
-                .unwrap_or_else(|| "offline mode enabled (zero-egress)".to_owned());
-            return offline_response(provider, model, elapsed_millis(started), reason);
+        if let Some(reason) = self.effective_offline_reason() {
+            return AttemptOutcome {
+                response: offline_response(provider, model, elapsed_millis(started), reason),
+                http_status: None,
+                transport_retryable: false,
+            };
+        }
+        for media_path in &req.media_paths {
+            let expanded = expand_tilde_path(media_path);
+            if let Some(reason) = check_no_egress_sentinel(&expanded).offline_reason() {
+                return AttemptOutcome {
+                    response: offline_response(provider, model, elapsed_millis(started), reason),
+                    http_status: None,
+                    transport_retryable: false,
+                };
+            }
         }
         let mut loaded_secrets: Vec<SecretString> = Vec::new();
-
-        match self.execute(req, provider, &model, &mut loaded_secrets, started) {
-            Ok(resp) => resp,
+        match self.execute(
+            req,
+            provider,
+            &model,
+            deadline,
+            &mut loaded_secrets,
+            started,
+        ) {
+            Ok(response) => AttemptOutcome {
+                response,
+                http_status: Some(200),
+                transport_retryable: false,
+            },
             Err(err) => {
                 let elapsed_ms = elapsed_millis(started);
                 let refs: Vec<&SecretString> = loaded_secrets.iter().collect();
-                error_response(provider, model, elapsed_ms, redact_secrets(&err, &refs))
+                let (http_status, transport_retryable, raw_msg) = match err {
+                    ExecuteErr::Http { status, message } => (Some(status), false, message),
+                    ExecuteErr::Transport { retryable, message } => (None, retryable, message),
+                    ExecuteErr::Other(message) => (None, false, message),
+                };
+                AttemptOutcome {
+                    response: error_response(
+                        provider,
+                        model,
+                        elapsed_ms,
+                        redact_secrets(&raw_msg, &refs),
+                    ),
+                    http_status,
+                    transport_retryable,
+                }
             }
         }
     }
@@ -179,167 +376,64 @@ impl Client {
         req: &DecisionRequest,
         provider: Provider,
         model: &str,
+        deadline: Option<Instant>,
         loaded_secrets: &mut Vec<SecretString>,
         started: Instant,
-    ) -> Result<DecisionResponse, String> {
-        let questions = normalize_questions(&req.questions)?;
-        let content = build_input_content(req)?;
-        let api_key = self.resolve_api_key(provider)?;
+    ) -> Result<DecisionResponse, ExecuteErr> {
+        let questions = normalize_questions(&req.questions).map_err(ExecuteErr::Other)?;
+        let content = build_input_content(req).map_err(ExecuteErr::Other)?;
+        let target_url = match provider {
+            Provider::OpenRouter => self.openrouter_url.as_str(),
+            Provider::Gemini => self.gemini_url.as_str(),
+        };
+        if provider == Provider::OpenRouter {
+            validate_base_url_with_policy(target_url, self.allow_custom_endpoints)
+                .map_err(ExecuteErr::Other)?;
+        }
+        let api_key = resolve_api_key_for_url(
+            &self.api_key_overrides,
+            &self.config.secrets_file,
+            provider,
+            target_url,
+        )
+        .map_err(ExecuteErr::Other)?;
         loaded_secrets.push(api_key.clone());
 
         let timeout_ms = req.timeout_ms.unwrap_or(self.config.timeout_ms);
         if timeout_ms == 0 {
-            return Err("timeout_ms must be positive".to_owned());
+            return Err(ExecuteErr::Other("timeout_ms must be positive".to_owned()));
         }
+        let call = build_provider_call(
+            provider,
+            &self.openrouter_url,
+            &self.gemini_url,
+            model,
+            &api_key,
+            &content,
+            &questions,
+        )
+        .map_err(ExecuteErr::Other)?;
 
-        let call = self.build_provider_call(provider, model, &api_key, &content, &questions)?;
-        let (status, raw_bytes) = self.post_json(
+        // Recompute remaining budget immediately before transport (after local prep & key load).
+        let timeout = remaining_before_deadline(deadline, timeout_ms)
+            .map_err(|(retryable, message)| ExecuteErr::Transport { retryable, message })?;
+
+        let (status, raw_bytes) = post_json(
+            &self.agent,
             call.url,
             (call.auth_header_name, &call.auth_header_value),
             &call.body,
-            Duration::from_millis(timeout_ms),
-        )?;
+            timeout,
+        )
+        .map_err(|(retryable, message)| ExecuteErr::Transport { retryable, message })?;
         let elapsed_ms = elapsed_millis(started);
 
         if !(200..300).contains(&status) {
-            return Err(extract_error_message(status, &raw_bytes));
+            return Err(ExecuteErr::Http {
+                status,
+                message: format_http_error_diagnostic(status),
+            });
         }
-        parse_success(provider, model, elapsed_ms, &raw_bytes)
-    }
-
-    fn resolve_api_key(&self, provider: Provider) -> Result<SecretString, String> {
-        if let Some(secret) = self.api_key_overrides.get(&provider)
-            && !secret.is_empty()
-        {
-            return Ok(secret.clone());
-        }
-        load_api_key(provider, &self.config.secrets_file)
-    }
-
-    fn build_provider_call<'a>(
-        &'a self,
-        provider: Provider,
-        model: &str,
-        api_key: &SecretString,
-        content: &WireInput,
-        questions: &BTreeMap<String, Question>,
-    ) -> Result<ProviderCall<'a>, String> {
-        match provider {
-            Provider::OpenRouter => {
-                let payload = OpenRouterPayload {
-                    model,
-                    state: content,
-                    questions,
-                };
-                let body = serde_json::to_vec(&payload)
-                    .map_err(|err| format!("failed to serialize OpenRouter request: {err}"))?;
-                Ok(ProviderCall {
-                    url: self.openrouter_url.as_str(),
-                    auth_header_name: "Authorization",
-                    auth_header_value: format!("Bearer {}", api_key.expose()),
-                    body,
-                })
-            }
-            Provider::Gemini => {
-                let payload = GeminiPayload {
-                    model,
-                    input: content,
-                    questions,
-                };
-                let body = serde_json::to_vec(&payload)
-                    .map_err(|err| format!("failed to serialize Gemini request: {err}"))?;
-                Ok(ProviderCall {
-                    url: self.gemini_url.as_str(),
-                    auth_header_name: "x-goog-api-key",
-                    auth_header_value: api_key.expose().to_owned(),
-                    body,
-                })
-            }
-        }
-    }
-
-    fn post_json(
-        &self,
-        url: &str,
-        auth_header: (&'static str, &str),
-        body: &[u8],
-        timeout: Duration,
-    ) -> Result<(u16, Vec<u8>), String> {
-        let result = self
-            .agent
-            .post(url)
-            .config()
-            .timeout_global(Some(timeout))
-            .http_status_as_error(false)
-            .build()
-            .header("Content-Type", "application/json")
-            .header("User-Agent", USER_AGENT)
-            .header(auth_header.0, auth_header.1)
-            .send(body);
-
-        let mut resp = result.map_err(format_transport_error)?;
-        let status = resp.status().as_u16();
-        let bytes = resp
-            .body_mut()
-            .read_to_vec()
-            .map_err(format_transport_error)?;
-        Ok((status, bytes))
-    }
-}
-
-fn format_transport_error(err: ureq::Error) -> String {
-    match err {
-        ureq::Error::Timeout(kind) => format!("request timed out: {kind}"),
-        ureq::Error::Io(io_err)
-            if matches!(
-                io_err.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            ) =>
-        {
-            format!("request timed out: {io_err}")
-        }
-        other => format!("network error: {other}"),
-    }
-}
-
-fn elapsed_millis(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-fn error_response(
-    provider: Provider,
-    model: String,
-    latency_ms: u64,
-    error: String,
-) -> DecisionResponse {
-    DecisionResponse {
-        ok: false,
-        provider,
-        model,
-        latency_ms,
-        cost_usd: None,
-        input_tokens: None,
-        answers: BTreeMap::new(),
-        error: Some(error),
-        offline: false,
-    }
-}
-
-fn offline_response(
-    provider: Provider,
-    model: String,
-    latency_ms: u64,
-    error: String,
-) -> DecisionResponse {
-    DecisionResponse {
-        ok: false,
-        provider,
-        model,
-        latency_ms,
-        cost_usd: None,
-        input_tokens: None,
-        answers: BTreeMap::new(),
-        error: Some(error),
-        offline: true,
+        parse_success(provider, model, elapsed_ms, &raw_bytes).map_err(ExecuteErr::Other)
     }
 }
